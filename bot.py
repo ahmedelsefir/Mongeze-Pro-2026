@@ -41,7 +41,7 @@ def run_telegram_bot() -> None:
         raise RuntimeError("TELEGRAM_TOKEN is not configured")
     application = Application.builder().token(token).build()
     application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("ايميل", handle_email))
+    application.add_handler(CommandHandler("email", handle_email))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, reply_to_message))
     application.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
 

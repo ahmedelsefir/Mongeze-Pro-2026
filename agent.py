@@ -123,7 +123,7 @@ class MongezAgent:
         if re.search(r"(file|files|folder|directory|ملف|ملفات|مجلد)", lowered):
             return "أرسل أسماء الملفات والمجلدات وطريقة التنظيم المطلوبة؛ لن أغيّر ملفات جهازك دون طلب واضح."
 
-        return "أنا منجز، مساعدك الشخصي والبرمجي. أستطيع تلخيص النصوص وتنظيم المهام وشرح الكود وإصلاحه مبدئياً وحفظ المعلومات والبحث في الذاكرة ومساعدتك في إعداد مسودات البريد."
+        return "أنا منجز، مساعدك الشخصي والبرمجي. أستطيع تلخيص النصوص وتنظيم المهام وشرح الكود وإصلاحه مبدئياً وحفظ المعلومات والبحث في الذاكرة ومساعدتك في البريد."
 
     def _business_response(self, text: str) -> str:
         lowered = text.casefold()
@@ -206,7 +206,7 @@ def run_agent() -> None:
         raise RuntimeError("TELEGRAM_TOKEN is not configured")
     application = Application.builder().token(token).build()
     application.add_handler(CommandHandler("start", handle_start))
-    application.add_handler(CommandHandler("ايميل", handle_email))
+    application.add_handler(CommandHandler("email", handle_email))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
     application.run_polling()
 

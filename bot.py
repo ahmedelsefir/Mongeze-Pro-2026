@@ -1,91 +1,167 @@
-"""Telegram polling and FastAPI interface for Mongez AI."""
+"""FastAPI service with Telegram polling managed by the ASGI lifespan."""
 
-import asyncio
+from __future__ import annotations
+
+import logging
 import os
+from contextlib import asynccontextmanager
+from typing import AsyncIterator
 
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from agent import MongezAgent, brain_text, handle_email, handle_start, is_owner
+from agent import MongezAgent, handle_start, is_owner
 
-app = FastAPI(title="Mongez AI", version="2.0.0")
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
+logger = logging.getLogger(__name__)
 
 
 class ChatRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=10_000)
+    session_id: str | None = Field(default=None, max_length=256)
+
+
+def _build_telegram_application(token: str) -> Application:
+    application = Application.builder().token(token).build()
+    application.add_handler(CommandHandler("start", handle_start))
+    application.add_handler(CommandHandler("email", handle_email))
+    application.add_handler(CommandHandler("services", handle_services))
+    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, reply_to_message))
+    return application
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI) -> AsyncIterator[None]:
+    """Run polling on FastAPI's event loop and stop it cleanly on shutdown."""
+    token = os.getenv("TELEGRAM_TOKEN")
+    if not token:
+        logger.warning("TELEGRAM_TOKEN is not configured; starting HTTP API without Telegram polling")
+        yield
+        return
+
+    telegram_application = _build_telegram_application(token)
+    updater = telegram_application.updater
+    initialized = False
+    started = False
+    polling = False
+    try:
+        await telegram_application.initialize()
+        initialized = True
+        await telegram_application.start()
+        started = True
+        if updater is None:
+            raise RuntimeError("Telegram application has no updater; polling cannot start")
+        await updater.start_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+        polling = True
+        logger.info("Telegram polling started with FastAPI")
+        yield
+    except Exception:
+        logger.exception("Telegram polling lifecycle failed")
+        raise
+    finally:
+        if polling and updater is not None:
+            try:
+                await updater.stop()
+            except Exception:
+                logger.exception("Failed to stop Telegram polling cleanly")
+        if started:
+            try:
+                await telegram_application.stop()
+            except Exception:
+                logger.exception("Failed to stop Telegram application cleanly")
+        if initialized:
+            try:
+                await telegram_application.shutdown()
+            except Exception:
+                logger.exception("Failed to shut down Telegram application cleanly")
+
+
+app = FastAPI(title="Mongez AI", version="3.0.0", lifespan=lifespan)
 
 
 @app.get("/")
 def read_root() -> dict[str, str]:
-    return {"message": "Welcome to Mongez AI"}
+    return {"message": "Mongez AI is running"}
 
 
 @app.post("/chat")
 def chat(request: ChatRequest) -> dict[str, str]:
-    """Public API; unauthenticated requests are kept in business mode."""
-    return {"response": MongezAgent().respond(request.prompt, is_owner=False)}
-
-
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    """Keep the welcome message exclusive to the /start command."""
-    await handle_start(update, context)
-
-
-def _reply_for_message(text: str, update: Update) -> str:
-    """Apply explicit business routes before asking the local agent."""
-    normalized = (text or "").casefold()
-
-    # Route these in the required priority order.
-    if "نظملي" in normalized or "نظم" in normalized:
-        return brain_text(
-            "organize_menu",
-            "تمام، ننظم شغلك خطوة خطوة. أقدر أساعدك في متابعة الطلبات، التذكيرات، حساب التكلفة، وترتيب المهام. قولّي نبدأ بإيه؟",
-        )
-    if any(word in normalized for word in ("سجل", "طلب", "عميل")):
-        return "تمام، سجلت الطلب، ابعت اسم العميل والعنوان"
-    if any(word in normalized for word in ("خدمات", "خادمات", "/خدمات")):
-        return "خدماتنا:\n• كاميرات\n• صيانة DVR\n• أنظمة تحكم\n• دش وشاشات"
-
+    """HTTP conversations are intentionally treated as non-owner sessions."""
     try:
-        response = MongezAgent().respond(text, is_owner=is_owner(update))
-        # The agent's legacy business fallback is a welcome message. Never expose
-        # that fallback for ordinary messages; use a response tied to the input.
-        welcome_replies = {
-            MongezAgent.business_welcome(),
-            brain_text("business_help", ""),
-            brain_text("welcome", ""),
-        }
-        if not response or response.strip() in welcome_replies:
-            return brain_text(
-                "unknown",
-                f'وصلتني رسالتك «{text.strip()}»، وضحلي محتاج مساعدة إزاي؟',
+        session_id = request.session_id or "http:anonymous"
+        return {
+            "response": MongezAgent().respond(
+                request.prompt,
+                session_id=session_id,
+                is_owner=False,
             )
-        return response
+        }
+    except Exception as error:
+        logger.exception("Failed to process HTTP chat request")
+        raise HTTPException(status_code=500, detail="تعذر معالجة الرسالة حالياً.") from error
+
+
+async def handle_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if message is None:
+        return
+    if not is_owner(update):
+        await message.reply_text("الأمر ده متاح للمالك بس.")
+        return
+    try:
+        answer = MongezAgent().respond(
+            "افحص البريد",
+            session_id=str(update.effective_chat.id if update.effective_chat else update.effective_user.id),
+            is_owner=True,
+        )
+        await message.reply_text(answer)
     except Exception:
-        return "مش فاهم، وضحلي أكتر"
+        logger.exception("Failed to handle /email for Telegram update %s", update.update_id)
+        await message.reply_text("حصلت مشكلة أثناء تنفيذ الأمر. حاول تاني بعد شوية.")
+
+
+async def handle_services(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    message = update.effective_message
+    if message is None:
+        return
+    try:
+        answer = MongezAgent().respond(
+            "الخدمات",
+            session_id=str(update.effective_chat.id if update.effective_chat else update.effective_user.id),
+            is_owner=is_owner(update),
+        )
+        await message.reply_text(answer)
+    except Exception:
+        logger.exception("Failed to handle /services for Telegram update %s", update.update_id)
+        await message.reply_text("حصلت مشكلة أثناء عرض الخدمات. حاول تاني بعد شوية.")
 
 
 async def reply_to_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    message = getattr(update, "effective_message", None)
-    text = getattr(message, "text", None)
-    if message and text:
-        answer = await asyncio.to_thread(_reply_for_message, text, update)
+    message = update.effective_message
+    if message is None or not message.text:
+        return
+    chat = update.effective_chat
+    user = update.effective_user
+    session_id = str(chat.id if chat is not None else user.id if user is not None else "unknown")
+    try:
+        answer = await __import__("asyncio").to_thread(
+            MongezAgent().respond,
+            message.text,
+            session_id=session_id,
+            is_owner=is_owner(update),
+        )
         await message.reply_text(answer)
-
-
-def run_telegram_bot() -> None:
-    token = os.getenv("TELEGRAM_TOKEN")
-    if not token:
-        raise RuntimeError("TELEGRAM_TOKEN is not configured")
-    application = Application.builder().token(token).build()
-    application.add_handler(CommandHandler("start", start))
-    application.add_handler(CommandHandler("email", handle_email))
-    # Include commands in text handling so /خدمات gets the services route.
-    application.add_handler(MessageHandler(filters.TEXT, reply_to_message))
-    application.run_polling(drop_pending_updates=True, allowed_updates=Update.ALL_TYPES)
+    except Exception:
+        logger.exception("Failed to handle Telegram message for session %s", session_id)
+        await message.reply_text("حصلت مشكلة أثناء معالجة رسالتك. حاول تاني بعد شوية.")
 
 
 if __name__ == "__main__":
-    run_telegram_bot()
+    import uvicorn
+
+    uvicorn.run("bot:app", host="0.0.0.0", port=int(os.getenv("PORT", "8000")), reload=False)

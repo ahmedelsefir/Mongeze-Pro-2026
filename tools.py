@@ -3,9 +3,10 @@
 import ast
 import csv
 import json
+import os
 import re
 import threading
-from datetime import date, datetime, timezone
+from datetime import date, datetime
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -14,7 +15,16 @@ ORDERS_PATH = BASE_DIR / "orders.txt"
 TASKS_PATH = BASE_DIR / "tasks.txt"
 CLIENTS_PATH = BASE_DIR / "data.csv"
 REMINDERS_PATH = BASE_DIR / "reminders.jsonl"
-_DATA_LOCK = threading.Lock()
+_DATA_LOCK = threading.RLock()
+_ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+
+
+def _normalize_digits(value: str) -> str:
+    return str(value).translate(_ARABIC_DIGITS)
+
+
+def _local_timestamp() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
 def _load_memory() -> dict:
@@ -33,8 +43,12 @@ def _load_memory() -> dict:
 
 
 def _save_memory(memory: dict) -> None:
-    with MEMORY_PATH.open("w", encoding="utf-8") as handle:
-        json.dump(memory, handle, ensure_ascii=False, indent=2)
+    with _DATA_LOCK:
+        MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with MEMORY_PATH.open("w", encoding="utf-8") as handle:
+            json.dump(memory, handle, ensure_ascii=False, indent=2)
+            handle.flush()
+            os.fsync(handle.fileno())
 
 
 def tool_get_services() -> str:
@@ -44,19 +58,11 @@ def tool_get_services() -> str:
 
 def add_client(name: str, area: str, service: str) -> str:
     """Append a client to the existing CSV without replacing training data."""
-    client = {
-        "name": (name or "").strip(),
-        "area": (area or "").strip(),
-        "service": (service or "").strip(),
-    }
+    client = {"name": (name or "").strip(), "area": (area or "").strip(), "service": (service or "").strip()}
     if not all(client.values()):
         return "لازم تبعت الاسم والمنطقة والخدمة عشان أسجل العميل."
 
-    timestamp = datetime.now().astimezone().isoformat(timespec="seconds")
-    # Existing data.csv has the stable intent,question,answer training-data header.
-    # New client entries use intent=عميل and a JSON object in question, so no old
-    # rows or columns are rewritten and clients can be distinguished reliably.
-    row = ["عميل", json.dumps(client, ensure_ascii=False), timestamp]
+    row = ["عميل", json.dumps(client, ensure_ascii=False), _local_timestamp()]
     with _DATA_LOCK:
         CLIENTS_PATH.parent.mkdir(parents=True, exist_ok=True)
         needs_header = not CLIENTS_PATH.exists() or CLIENTS_PATH.stat().st_size == 0
@@ -66,30 +72,30 @@ def add_client(name: str, area: str, service: str) -> str:
                 writer.writerow(["intent", "question", "answer"])
             writer.writerow(row)
             handle.flush()
-            import os
             os.fsync(handle.fileno())
     return f"تمام، سجلت العميل {client['name']} في {client['area']} لخدمة {client['service']}."
 
 
 def _client_rows() -> list[dict[str, str]]:
-    if not CLIENTS_PATH.exists():
-        return []
-    clients = []
-    try:
-        with CLIENTS_PATH.open("r", encoding="utf-8", newline="") as handle:
-            for row in csv.DictReader(handle):
-                if row.get("intent") != "عميل":
-                    continue
-                try:
-                    client = json.loads(row.get("question", "{}"))
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(client, dict):
-                    client["timestamp"] = row.get("answer", "")
-                    clients.append(client)
-    except (OSError, csv.Error):
-        return []
-    return clients
+    with _DATA_LOCK:
+        if not CLIENTS_PATH.exists():
+            return []
+        clients = []
+        try:
+            with CLIENTS_PATH.open("r", encoding="utf-8", newline="") as handle:
+                for row in csv.DictReader(handle):
+                    if row.get("intent") != "عميل":
+                        continue
+                    try:
+                        client = json.loads(row.get("question", "{}"))
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(client, dict):
+                        client["timestamp"] = row.get("answer", "")
+                        clients.append(client)
+        except (OSError, csv.Error):
+            return []
+        return clients
 
 
 def list_today_jobs() -> str:
@@ -99,31 +105,48 @@ def list_today_jobs() -> str:
     if not jobs:
         return "مفيش طلبات مسجلة لنهارده لحد دلوقتي."
     lines = [f"طلبات النهارده ({len(jobs)}):"]
-    lines.extend(
-        f"• {job.get('name', '—')} — {job.get('area', '—')} — {job.get('service', '—')}"
-        for job in jobs
-    )
+    lines.extend(f"• {job.get('name', '—')} — {job.get('area', '—')} — {job.get('service', '—')}" for job in jobs)
     return "\n".join(lines)
 
 
 def remind_me(text: str, time: str) -> str:
     """Persist a reminder locally as append-only JSON Lines."""
-    clean_text = (text or "").strip()
-    clean_time = (time or "").strip()
+    clean_text = _normalize_digits((text or "").strip())
+    clean_time = _normalize_digits((time or "").strip())
     if not clean_text:
         return "اكتبلي محتوى التذكير الأول."
-    reminder = {
-        "text": clean_text,
-        "time": clean_time or "بدون ميعاد محدد",
-        "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-    }
+    reminder = {"text": clean_text, "time": clean_time or "بدون ميعاد محدد", "created_at": _local_timestamp()}
     with _DATA_LOCK:
+        REMINDERS_PATH.parent.mkdir(parents=True, exist_ok=True)
         with REMINDERS_PATH.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(reminder, ensure_ascii=False) + "\n")
             handle.flush()
-            import os
             os.fsync(handle.fileno())
     return f"حفظتلك التذكير: {clean_text} — {reminder['time']}"
+
+
+def list_reminders() -> str:
+    """Return reminders previously stored in reminders.jsonl."""
+    with _DATA_LOCK:
+        if not REMINDERS_PATH.exists():
+            return "مفيش تذكيرات مسجلة لحد دلوقتي."
+        reminders = []
+        try:
+            with REMINDERS_PATH.open("r", encoding="utf-8") as handle:
+                for line in handle:
+                    try:
+                        item = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(item, dict) and item.get("text"):
+                        reminders.append(item)
+        except OSError:
+            return "تعذر قراءة التذكيرات حالياً."
+    if not reminders:
+        return "مفيش تذكيرات مسجلة لحد دلوقتي."
+    return "التذكيرات المسجلة:\n" + "\n".join(
+        f"• {item.get('text', '')} — {item.get('time', 'بدون ميعاد محدد')}" for item in reminders
+    )
 
 
 def calculate_price(items) -> str:
@@ -133,8 +156,9 @@ def calculate_price(items) -> str:
     elif isinstance(items, (list, tuple)):
         pairs = [(str(index + 1), value) for index, value in enumerate(items)]
     else:
+        normalized = _normalize_digits(str(items or ""))
         pairs = []
-        for part in re.split(r"[,،\n]+", str(items or "")):
+        for part in re.split(r"[,،\n]+", normalized):
             part = part.strip()
             if not part:
                 continue
@@ -151,33 +175,42 @@ def calculate_price(items) -> str:
     lines = []
     for label, amount in pairs:
         try:
-            value = float(amount)
+            value = float(_normalize_digits(str(amount)))
         except (TypeError, ValueError):
             return f"سعر «{label}» مش رقم واضح. ابعت الأسعار بالأرقام."
         if value < 0:
             return "الأسعار لازم تكون أرقام موجبة أو صفر."
         total += value
-        lines.append(f"• {label}: {value:g} جنيه")
+        lines.append(f"��� {label}: {value:g} جنيه")
     return "التكلفة حسب الأسعار اللي بعتها:\n" + "\n".join(lines) + f"\nالإجمالي: {total:g} جنيه"
 
 
-def tool_create_order(name: str, place: str, service: str) -> str:
-    """Keep compatibility with older callers while storing new inquiries in CSV."""
-    return add_client(name, place, service)
-
-
 def tool_organize_tasks(task: str) -> str:
-    """Append a personal task to the existing tasks.txt file."""
-    clean_task = task.strip()
+    """Append a personal task to tasks.txt."""
+    clean_task = _normalize_digits((task or "").strip())
     if not clean_task:
         return "ابعت المهمة اللي عايز تنظمها."
-    timestamp = datetime.now(timezone.utc).isoformat()
-    with TASKS_PATH.open("a", encoding="utf-8") as handle:
-        handle.write(f"[{timestamp}] {clean_task}\n")
-        handle.flush()
-        import os
-        os.fsync(handle.fileno())
+    with _DATA_LOCK:
+        TASKS_PATH.parent.mkdir(parents=True, exist_ok=True)
+        with TASKS_PATH.open("a", encoding="utf-8") as handle:
+            handle.write(f"[{_local_timestamp()}] {clean_task}\n")
+            handle.flush()
+            os.fsync(handle.fileno())
     return f"أضفت المهمة لقائمة الشغل:\n{clean_task}"
+
+
+def list_tasks() -> str:
+    """List saved tasks from tasks.txt."""
+    with _DATA_LOCK:
+        if not TASKS_PATH.exists():
+            return "مفيش مهام مسجلة لحد دلوقتي."
+        try:
+            lines = [line.strip() for line in TASKS_PATH.read_text(encoding="utf-8").splitlines() if line.strip()]
+        except OSError:
+            return "تعذر قراءة المهام حالي��ً."
+    if not lines:
+        return "مفيش مهام مسجلة لحد دلوقتي."
+    return "المهام المسجلة:\n" + "\n".join(f"• {_normalize_digits(line)}" for line in lines)
 
 
 def tool_explain_code(code: str) -> str:
@@ -223,39 +256,33 @@ def tool_fix_code(code: str) -> str:
         if error.offset:
             location += f"، العمود {error.offset}"
         detail = error.msg or "خطأ نحوي"
-        return (
-            f"فيه خطأ نحوي مبدئي في Python عند {location}: {detail}.\n"
-            "راجع النقطتين والأقواس وعلامات الاقتباس. ده فحص نحوي بس؛ ما شغلتش الكود.\n"
-            f"```python\n{clean_code}\n```"
-        )
+        return f"فيه خطأ نحوي مبدئي في Python عند {location}: {detail}.\nراجع النقطتين والأقواس وعلامات الاقتباس. ده فحص نحوي بس؛ ما شغلتش الكود.\n```python\n{clean_code}\n```"
     except (ValueError, TypeError):
         pass
-    return (
-        "الكود عدى فحص البنية النحوية الأساسية لـ Python، لكن محتاج رسالة الخطأ الكاملة "
-        "والمدخلات والسلوك المتوقع لتحديد مشكلة التشغيل. ما شغلتش الكود.\n"
-        f"```text\n{clean_code}\n```"
-    )
+    return f"الكود عدى فحص البنية النحوية الأساسية لـ Python، لكن محتاج رسالة الخطأ الكاملة والمدخلات والسلوك المتوقع لتحديد مشكلة التشغيل. ما شغلتش الكود.\n```text\n{clean_code}\n```"
 
 
 def tool_remember(fact: str) -> str:
-    """Save a personal fact in the existing memory.json store."""
-    clean_fact = fact.strip()
+    """Save a personal fact in memory.json."""
+    clean_fact = _normalize_digits((fact or "").strip())
     if not clean_fact:
         return "اكتب المعلومة اللي عايزني أحفظها."
-    memory = _load_memory()
-    memory.setdefault("facts", []).append({"fact": clean_fact, "timestamp": datetime.now(timezone.utc).isoformat()})
-    _save_memory(memory)
+    with _DATA_LOCK:
+        memory = _load_memory()
+        memory.setdefault("facts", []).append({"fact": clean_fact, "timestamp": _local_timestamp()})
+        _save_memory(memory)
     return f"حفظت المعلومة:\n{clean_fact}"
 
 
 def tool_search_memory(query: str) -> str:
-    """Search the existing JSON fact memory case-insensitively."""
-    clean_query = (query or "").strip().casefold()
-    memory = _load_memory()
+    """Search saved facts case-insensitively and normalize Arabic digits."""
+    clean_query = _normalize_digits((query or "").strip()).casefold()
+    with _DATA_LOCK:
+        memory = _load_memory()
     matches = []
     for item in memory.get("facts", []):
         value = item.get("fact", "") if isinstance(item, dict) else str(item)
-        if not clean_query or clean_query in value.casefold():
+        if not clean_query or clean_query in _normalize_digits(value).casefold():
             matches.append(value)
     if not matches:
         return f"مفيش معلومات محفوظة بتطابق: {query}" if clean_query else "مفيش معلومات محفوظة لحد دلوقتي."

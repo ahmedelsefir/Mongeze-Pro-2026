@@ -32,10 +32,21 @@ _PROVIDER_DEFAULTS = {
     "groq": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
     "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.0-flash"),
 }
+_GEMINI_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash")
 _TASK_STATUSES = {"open", "in_progress", "completed", "cancelled"}
 _HISTORY: dict[str, list[dict[str, Any]]] = {}
 _HISTORY_LOCK = threading.RLock()
 _MAX_TOOL_ROUNDS = 5
+_MAX_DISCOVERED_MODELS = 20
+
+
+class LLMProviderError(RuntimeError):
+    """Provider error annotated with whether trying another model may help."""
+
+    def __init__(self, message: str, *, retryable: bool, status: int | None = None):
+        super().__init__(message)
+        self.retryable = retryable
+        self.status = status
 
 
 def _provider_config() -> tuple[str, str, str]:
@@ -47,9 +58,7 @@ def _provider_config() -> tuple[str, str, str]:
     default_url, default_model = _PROVIDER_DEFAULTS[provider]
     key = (os.getenv("LLM_API_KEY") or os.getenv(f"{provider.upper()}_API_KEY") or "").strip()
     if not key:
-        raise RuntimeError(
-            f"Missing LLM API key: set LLM_API_KEY or {provider.upper()}_API_KEY."
-        )
+        raise RuntimeError(f"Missing LLM API key: set LLM_API_KEY or {provider.upper()}_API_KEY.")
     base_url = (os.getenv("LLM_BASE_URL") or default_url).strip().rstrip("/")
     model = (os.getenv("LLM_MODEL") or default_model).strip()
     if not base_url.startswith(("https://", "http://")):
@@ -101,11 +110,7 @@ def _supabase_request(
     path = f"{base}/rest/v1/{urllib.parse.quote(table, safe='')}"
     if query:
         path += "?" + urllib.parse.urlencode(query)
-    headers = {
-        "apikey": key,
-        "Authorization": f"Bearer {key}",
-        "Accept": "application/json",
-    }
+    headers = {"apikey": key, "Authorization": f"Bearer {key}", "Accept": "application/json"}
     data = None
     if body is not None:
         data = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -134,11 +139,7 @@ def _execute_tool(name: str, args: dict[str, Any], is_owner: bool) -> str:
     if name == "create_order":
         return add_client(str(args.get("name", "")), str(args.get("area", "")), str(args.get("service", "")))
     if name == "list_tasks":
-        query = {
-            "select": "id,title,status,tool_result,created_at,updated_at",
-            "order": "created_at.desc",
-            "limit": "100",
-        }
+        query = {"select": "id,title,status,tool_result,created_at,updated_at", "order": "created_at.desc", "limit": "100"}
         if args.get("status"):
             status = str(args["status"])
             if status not in _TASK_STATUSES:
@@ -149,18 +150,14 @@ def _execute_tool(name: str, args: dict[str, Any], is_owner: bool) -> str:
     if name == "add_task":
         title = str(args.get("title", "")).strip()
         if not title:
-            raise ValueError("Task title is empty; provide the text after «أضف مهمة»." )
+            raise ValueError("Task title is empty; provide the text after «أضف مهمة».")
         rows = _supabase_request(
-            "agent_tasks",
-            method="POST",
+            "agent_tasks", method="POST",
             query={"select": "id,title,status,tool_result,created_at,updated_at"},
             body={"title": title, "status": "open"},
         )
         if not isinstance(rows, list) or not rows:
-            raise RuntimeError(
-                "Supabase accepted no task row in its response. Verify agent_tasks migrations "
-                "and INSERT/SELECT permissions, then retry."
-            )
+            raise RuntimeError("Supabase returned no inserted task row; verify agent_tasks migrations and INSERT/SELECT permissions.")
         return json.dumps(rows[0], ensure_ascii=False)
     if name == "update_task":
         task_id = str(args.get("task_id", "")).strip()
@@ -170,8 +167,7 @@ def _execute_tool(name: str, args: dict[str, Any], is_owner: bool) -> str:
         if status not in _TASK_STATUSES:
             raise ValueError(f"Invalid task status {status!r}; expected one of {sorted(_TASK_STATUSES)}.")
         rows = _supabase_request(
-            "agent_tasks",
-            method="PATCH",
+            "agent_tasks", method="PATCH",
             query={"id": f"eq.{task_id}", "select": "id,title,status,tool_result,created_at,updated_at"},
             body={"status": status},
         )
@@ -197,60 +193,143 @@ def _chat_completion(
         {"model": model, "messages": messages, "tools": tools, "tool_choice": "auto", "temperature": 0.4}
     ).encode("utf-8")
     request = urllib.request.Request(
-        f"{base_url}/chat/completions",
-        data=payload,
-        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-        method="POST",
+        f"{base_url}/chat/completions", data=payload,
+        headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"}, method="POST",
     )
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
             result = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
         detail = error.read().decode("utf-8", errors="replace")[:1000]
-        raise RuntimeError(f"LLM provider request failed (HTTP {error.code}): {detail}") from error
-    except urllib.error.URLError as error:
-        raise RuntimeError(f"Could not reach LLM provider at {base_url}: {error.reason}") from error
-    except (TimeoutError, json.JSONDecodeError) as error:
-        raise RuntimeError(f"LLM provider response could not be read: {error}") from error
+        detail_lower = detail.lower()
+        unavailable_hint = any(term in detail_lower for term in ("model not found", "model_not_found", "does not exist", "unavailable", "not supported"))
+        retryable = error.code in {404, 429, 500, 502, 503, 504} or (error.code == 400 and unavailable_hint)
+        raise LLMProviderError(
+            f"LLM provider request failed for model {model!r} (HTTP {error.code}): {detail}",
+            retryable=retryable,
+            status=error.code,
+        ) from error
+    except (urllib.error.URLError, TimeoutError) as error:
+        reason = error.reason if isinstance(error, urllib.error.URLError) else error
+        raise LLMProviderError(f"Could not reach LLM provider for model {model!r}: {reason}", retryable=True) from error
+    except json.JSONDecodeError as error:
+        raise LLMProviderError(f"LLM provider returned invalid JSON for model {model!r}: {error}", retryable=False) from error
+
     if not isinstance(result, dict) or not result.get("choices"):
-        raise RuntimeError(f"LLM provider returned an invalid completion for model {model!r}: missing choices.")
-    answer = result["choices"][0].get("message") if isinstance(result["choices"][0], dict) else None
+        raise LLMProviderError(f"LLM provider returned an invalid completion for model {model!r}: missing choices.", retryable=False)
+    choice = result["choices"][0]
+    answer = choice.get("message") if isinstance(choice, dict) else None
     if not isinstance(answer, dict):
-        raise RuntimeError(f"LLM provider returned an invalid message for model {model!r}.")
+        raise LLMProviderError(f"LLM provider returned an invalid message for model {model!r}.", retryable=False)
     return answer
+
+
+def _configured_fallback_models(provider: str) -> list[str]:
+    configured = [item.strip() for item in os.getenv("LLM_FALLBACK_MODELS", "").split(",") if item.strip()]
+    defaults = list(_GEMINI_FALLBACK_MODELS) if provider == "gemini" else []
+    return list(dict.fromkeys(configured + defaults))
+
+
+def _discover_available_models(base_url: str, key: str) -> list[str]:
+    """Best-effort discovery of compatible models exposed by the provider."""
+    request = urllib.request.Request(
+        f"{base_url}/models",
+        headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
+        method="GET",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+    except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+        logger.warning("Could not discover available LLM models from /models: %s", error)
+        return []
+
+    entries = payload.get("data", payload.get("models", [])) if isinstance(payload, dict) else []
+    if not isinstance(entries, list):
+        return []
+    discovered: list[str] = []
+    for entry in entries[:_MAX_DISCOVERED_MODELS]:
+        if isinstance(entry, dict):
+            model_id = entry.get("id") or entry.get("name")
+        else:
+            model_id = entry if isinstance(entry, str) else None
+        if isinstance(model_id, str) and model_id.strip():
+            model_id = model_id.strip()
+            if model_id.startswith("models/"):
+                model_id = model_id[len("models/"):]
+            discovered.append(model_id)
+    return list(dict.fromkeys(discovered))
+
+
+def _chat_completion_with_fallback(
+    base_url: str,
+    key: str,
+    model: str,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]],
+    provider: str,
+) -> tuple[dict[str, Any], str]:
+    """Try the requested model, configured fallbacks, then discovered models."""
+    attempted: set[str] = set()
+    candidates = [model, *_configured_fallback_models(provider)]
+    last_error: Exception | None = None
+
+    while True:
+        for candidate in candidates:
+            if candidate in attempted:
+                continue
+            attempted.add(candidate)
+            try:
+                answer = _chat_completion(base_url, key, candidate, messages, tools)
+                logger.info("LLM request succeeded (provider=%s, model=%s)", provider, candidate)
+                return answer, candidate
+            except LLMProviderError as error:
+                last_error = error
+                logger.warning(
+                    "LLM model attempt failed (provider=%s, model=%s, retryable=%s): %s",
+                    provider, candidate, error.retryable, error,
+                )
+                if not error.retryable:
+                    raise
+
+        discovered = [candidate for candidate in _discover_available_models(base_url, key) if candidate not in attempted]
+        if not discovered:
+            if last_error is not None:
+                raise last_error
+            raise RuntimeError("No LLM models were available to try.")
+        logger.info("Discovered %d candidate model(s) from provider /models", len(discovered))
+        candidates = discovered
 
 
 def respond_with_llm(text: str, *, is_owner: bool, session_id: str | int | None = None) -> str:
     """Run one conversational turn, allowing the model to invoke safe tools."""
-    base_url, key, model = _provider_config()
+    base_url, key, configured_model = _provider_config()
+    provider = (os.getenv("LLM_PROVIDER") or "openai").strip().lower()
     session_key = str(session_id if session_id is not None else "default")
     tool_specs = _public_tools() + (_task_tools() if is_owner else [])
     with _HISTORY_LOCK:
         history = list(_HISTORY.get(session_key, []))
     messages: list[dict[str, Any]] = [
-        {
-            "role": "system",
-            "content": SYSTEM_PROMPT + ("\nالمستخدم هو مالك الحساب." if is_owner else "\nالمستخدم عميل؛ لا تستخدم أو تكشف مهام أو ذاكرة المالك."),
-        },
+        {"role": "system", "content": SYSTEM_PROMPT + ("\nالمستخدم هو مالك الحساب." if is_owner else "\nالمستخدم عميل؛ لا تستخدم أو تكشف مهام أو ذاكرة المالك.")},
         *history,
         {"role": "user", "content": text},
     ]
+    active_model = configured_model
     for _ in range(_MAX_TOOL_ROUNDS):
-        try:
-            answer = _chat_completion(base_url, key, model, messages, tool_specs)
-        except Exception:
-            logger.exception("LLM request failed (provider=%s, model=%s, base_url=%s)", os.getenv("LLM_PROVIDER", "openai"), model, base_url)
-            raise
+        answer, active_model = _chat_completion_with_fallback(
+            base_url, key, active_model, messages, tool_specs, provider
+        )
         calls = answer.get("tool_calls") or []
         if not calls:
             content = answer.get("content")
             if not isinstance(content, str) or not content.strip():
-                raise RuntimeError(f"LLM model {model!r} returned an empty response.")
+                raise RuntimeError(f"LLM model {active_model!r} returned an empty response.")
             with _HISTORY_LOCK:
                 updated = _HISTORY.setdefault(session_key, [])
                 updated.extend(({"role": "user", "content": text}, {"role": "assistant", "content": content.strip()}))
                 del updated[:-24]
             return content.strip()
+
         messages.append(answer)
         for call in calls:
             function = call.get("function") or {}
@@ -261,10 +340,10 @@ def respond_with_llm(text: str, *, is_owner: bool, session_id: str | int | None 
                     raise ValueError("tool arguments must be a JSON object")
                 result = _execute_tool(name, arguments, is_owner)
             except Exception as error:
-                logger.exception("Mongez tool %s failed (provider=%s, model=%s)", name, os.getenv("LLM_PROVIDER", "openai"), model)
+                logger.exception("Mongez tool %s failed (provider=%s, model=%s)", name, provider, active_model)
                 result = (
                     f"تعذر تنفيذ الأداة {name!r} ولم يتم تأكيد العملية. السبب: {type(error).__name__}: {error}. "
                     "أبلغ المستخدم بالفشل بوضوح ولا تدّع نجاحها."
                 )
             messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": result})
-    raise RuntimeError(f"LLM model {model!r} exceeded {_MAX_TOOL_ROUNDS} tool-call rounds.")
+    raise RuntimeError(f"LLM model {active_model!r} exceeded {_MAX_TOOL_ROUNDS} tool-call rounds.")

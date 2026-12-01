@@ -18,6 +18,7 @@ python -m pip install -r requirements.txt
 - `LLM_PROVIDER`: `openai` (افتراضي) أو `groq` أو `gemini`.
 - `LLM_API_KEY` أو مفتاح المزود (`OPENAI_API_KEY` / `GROQ_API_KEY` / `GEMINI_API_KEY`): مطلوب لإجابات المحادثة واستدعاء الأدوات.
 - `LLM_MODEL` و`LLM_BASE_URL`: اختياريان لتخصيص النموذج أو endpoint المتوافق مع OpenAI؛ عند تركهما فارغين تستخدم القيم الافتراضية للمزود.
+- `LLM_FALLBACK_MODELS`: اختياري؛ قائمة نماذج بديلة مفصولة بفواصل. عند استخدام Gemini، يجرب النظام تلقائياً `gemini-2.5-flash` ثم `gemini-2.0-flash` ثم `gemini-1.5-flash`، وبعدها يكتشف النماذج المتاحة من `/models` إذا لم ينجح أي نموذج.
 - `PORT`: منفذ HTTP، افتراضياً `8000`.
 
 ```bash

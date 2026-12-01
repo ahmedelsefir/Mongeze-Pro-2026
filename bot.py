@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 from contextlib import asynccontextmanager
 from typing import AsyncIterator
 
@@ -13,7 +14,7 @@ from pydantic import BaseModel, Field
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
-from agent import MongezAgent, handle_start, is_owner
+from agent import MongezAgent, is_owner
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -25,6 +26,22 @@ logger = logging.getLogger(__name__)
 class ChatRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=10_000)
     session_id: str | None = Field(default=None, max_length=256)
+
+
+def _clean_telegram_reply(text: str) -> str:
+    """Remove internal reasoning and plans before a reply reaches Telegram."""
+    cleaned = re.sub(
+        r"<(thought|thinking)\b[^>]*>.*?</\1\s*>",
+        "",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    # Keep line breaks around removed plan text so the rest of the response
+    # retains its original spacing and blank lines.
+    cleaned = re.sub(r"^[ \t]*Plan\s*:[^\r\n]*", "", cleaned, flags=re.IGNORECASE | re.MULTILINE)
+    if not cleaned.strip():
+        return "لم أتمكن من تجهيز رد مناسب."
+    return cleaned
 
 
 def _build_telegram_application(token: str) -> Application:
@@ -108,6 +125,27 @@ def chat(request: ChatRequest) -> dict[str, str]:
         raise HTTPException(status_code=500, detail="تعذر معالجة الرسالة حالياً.") from error
 
 
+async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    del context
+    message = update.effective_message
+    if message is None:
+        return
+    chat = update.effective_chat
+    user = update.effective_user
+    session_id = str(chat.id if chat is not None else user.id if user is not None else "unknown")
+    try:
+        answer = await asyncio.to_thread(
+            MongezAgent().respond,
+            "أهلاً",
+            session_id=session_id,
+            is_owner=is_owner(update),
+        )
+        await message.reply_text(_clean_telegram_reply(answer))
+    except Exception:
+        logger.exception("Failed to handle /start for Telegram update %s", update.update_id)
+        await message.reply_text("حصلت مشكلة أثناء معالجة رسالتك. راجع سجل الخدمة لمعرفة السبب.")
+
+
 async def handle_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     del context
     message = update.effective_message
@@ -123,7 +161,7 @@ async def handle_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
             session_id=str(update.effective_chat.id if update.effective_chat else update.effective_user.id),
             is_owner=True,
         )
-        await message.reply_text(answer)
+        await message.reply_text(_clean_telegram_reply(answer))
     except Exception:
         logger.exception("Failed to handle /email for Telegram update %s", update.update_id)
         await message.reply_text("حصلت مشكلة أثناء تنفيذ الأمر. راجع سجل الخدمة لمعرفة السبب.")
@@ -141,7 +179,7 @@ async def handle_services(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             session_id=str(update.effective_chat.id if update.effective_chat else update.effective_user.id),
             is_owner=is_owner(update),
         )
-        await message.reply_text(answer)
+        await message.reply_text(_clean_telegram_reply(answer))
     except Exception:
         logger.exception("Failed to handle /services for Telegram update %s", update.update_id)
         await message.reply_text("حصلت مشكلة أثناء عرض الخدمات. راجع سجل الخدمة لمعرفة السبب.")
@@ -162,7 +200,7 @@ async def reply_to_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             session_id=session_id,
             is_owner=is_owner(update),
         )
-        await message.reply_text(answer)
+        await message.reply_text(_clean_telegram_reply(answer))
     except Exception:
         logger.exception(
             "Failed to process Telegram message (update_id=%s, session=%s)",

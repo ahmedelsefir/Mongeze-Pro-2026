@@ -1,4 +1,4 @@
-"""Persistent local tools used by MongezAgent; no paid services are required."""
+"""Persistent tools used by MongezAgent; facts are stored in Supabase."""
 
 import ast
 import csv
@@ -9,8 +9,10 @@ import threading
 from datetime import date, datetime
 from pathlib import Path
 
+from supabase_memory import clean_plain_text, save_fact, search_facts
+
 BASE_DIR = Path(__file__).resolve().parent
-MEMORY_PATH = BASE_DIR / "memory.json"
+MEMORY_PATH = BASE_DIR / "memory.json"  # Kept for legacy file compatibility; new facts use agent_facts.
 ORDERS_PATH = BASE_DIR / "orders.txt"
 TASKS_PATH = BASE_DIR / "tasks.txt"
 CLIENTS_PATH = BASE_DIR / "data.csv"
@@ -27,41 +29,14 @@ def _local_timestamp() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def _load_memory() -> dict:
-    if not MEMORY_PATH.exists():
-        return {"facts": [], "orders": []}
-    try:
-        with MEMORY_PATH.open("r", encoding="utf-8") as handle:
-            memory = json.load(handle)
-        if not isinstance(memory, dict):
-            return {"facts": [], "orders": []}
-        memory.setdefault("facts", [])
-        memory.setdefault("orders", [])
-        return memory
-    except (json.JSONDecodeError, OSError):
-        return {"facts": [], "orders": []}
-
-
-def _save_memory(memory: dict) -> None:
-    with _DATA_LOCK:
-        MEMORY_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with MEMORY_PATH.open("w", encoding="utf-8") as handle:
-            json.dump(memory, handle, ensure_ascii=False, indent=2)
-            handle.flush()
-            os.fsync(handle.fileno())
-
-
 def tool_get_services() -> str:
-    """Return the requested services in concise Egyptian Arabic."""
     return "خدماتنا:\n• كاميرات\n• صيانة DVR\n• أنظمة تحكم\n• دش وشاشات"
 
 
 def add_client(name: str, area: str, service: str) -> str:
-    """Append a client to the existing CSV without replacing training data."""
     client = {"name": (name or "").strip(), "area": (area or "").strip(), "service": (service or "").strip()}
     if not all(client.values()):
         return "لازم تبعت الاسم والمنطقة والخدمة عشان أسجل العميل."
-
     row = ["عميل", json.dumps(client, ensure_ascii=False), _local_timestamp()]
     with _DATA_LOCK:
         CLIENTS_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -99,7 +74,6 @@ def _client_rows() -> list[dict[str, str]]:
 
 
 def list_today_jobs() -> str:
-    """List client jobs appended to data.csv today, using local time."""
     today = date.today().isoformat()
     jobs = [job for job in _client_rows() if str(job.get("timestamp", "")).startswith(today)]
     if not jobs:
@@ -110,7 +84,6 @@ def list_today_jobs() -> str:
 
 
 def remind_me(text: str, time: str) -> str:
-    """Persist a reminder locally as append-only JSON Lines."""
     clean_text = _normalize_digits((text or "").strip())
     clean_time = _normalize_digits((time or "").strip())
     if not clean_text:
@@ -126,7 +99,6 @@ def remind_me(text: str, time: str) -> str:
 
 
 def list_reminders() -> str:
-    """Return reminders previously stored in reminders.jsonl."""
     with _DATA_LOCK:
         if not REMINDERS_PATH.exists():
             return "مفيش تذكيرات مسجلة لحد دلوقتي."
@@ -150,7 +122,6 @@ def list_reminders() -> str:
 
 
 def calculate_price(items) -> str:
-    """Sum explicit item prices; never invent a price for an item."""
     if isinstance(items, dict):
         pairs = [(str(name), value) for name, value in items.items()]
     elif isinstance(items, (list, tuple)):
@@ -163,16 +134,14 @@ def calculate_price(items) -> str:
             if not part:
                 continue
             match = re.search(r"(-?\d+(?:\.\d+)?)\s*(?:جنيه|جنيهًا|جنيهات|جنيه مصري|EGP|LE)?\s*$", part, re.I)
-            if match:
-                label = part[:match.start()].strip(" :-–") or "بند"
-                pairs.append((label, float(match.group(1))))
-            else:
+            if not match:
                 return f"مش واضح سعر البند «{part}». ابعت كل بند ومعاه سعره؛ مش هافترض أسعار."
-
+            label = part[:match.start()].strip(" :-–") or "بند"
+            pairs.append((label, float(match.group(1)))
+            )
     if not pairs:
         return "ابعت البنود وأسعارها عشان أحسب الإجمالي."
-    total = 0.0
-    lines = []
+    total, lines = 0.0, []
     for label, amount in pairs:
         try:
             value = float(_normalize_digits(str(amount)))
@@ -181,12 +150,11 @@ def calculate_price(items) -> str:
         if value < 0:
             return "الأسعار لازم تكون أرقام موجبة أو صفر."
         total += value
-        lines.append(f"��� {label}: {value:g} جنيه")
+        lines.append(f"💰 {label}: {value:g} جنيه")
     return "التكلفة حسب الأسعار اللي بعتها:\n" + "\n".join(lines) + f"\nالإجمالي: {total:g} جنيه"
 
 
 def tool_organize_tasks(task: str) -> str:
-    """Append a personal task to tasks.txt."""
     clean_task = _normalize_digits((task or "").strip())
     if not clean_task:
         return "ابعت المهمة اللي عايز تنظمها."
@@ -200,27 +168,24 @@ def tool_organize_tasks(task: str) -> str:
 
 
 def list_tasks() -> str:
-    """List saved tasks from tasks.txt."""
     with _DATA_LOCK:
         if not TASKS_PATH.exists():
             return "مفيش مهام مسجلة لحد دلوقتي."
         try:
             lines = [line.strip() for line in TASKS_PATH.read_text(encoding="utf-8").splitlines() if line.strip()]
         except OSError:
-            return "تعذر قراءة المهام حالي��ً."
+            return "تعذر قراءة المهام حالياً."
     if not lines:
         return "مفيش مهام مسجلة لحد دلوقتي."
     return "المهام المسجلة:\n" + "\n".join(f"• {_normalize_digits(line)}" for line in lines)
 
 
 def tool_explain_code(code: str) -> str:
-    """Provide a lightweight structural explanation without executing code."""
     clean_code = code.strip()
     if not clean_code:
         return "مفيش كود اتبعت عشان أشرحه."
-    lines = [line.strip() for line in clean_code.splitlines() if line.strip()]
     result = ["شرح مبسط للكود (من غير تشغيله):"]
-    for number, line in enumerate(lines, start=1):
+    for number, line in enumerate((line.strip() for line in clean_code.splitlines() if line.strip()), 1):
         if line.startswith(("#", "//")):
             description = "تعليق توضيحي."
         elif line.startswith(("def ", "async def ")):
@@ -245,7 +210,6 @@ def tool_explain_code(code: str) -> str:
 
 
 def tool_fix_code(code: str) -> str:
-    """Perform safe Python syntax diagnostics and request context for runtime bugs."""
     clean_code = code.strip()
     if not clean_code:
         return "مفيش كود اتبعت عشان أراجعه."
@@ -263,27 +227,16 @@ def tool_fix_code(code: str) -> str:
 
 
 def tool_remember(fact: str) -> str:
-    """Save a personal fact in memory.json."""
-    clean_fact = _normalize_digits((fact or "").strip())
+    clean_fact = clean_plain_text(_normalize_digits((fact or "").strip()))
     if not clean_fact:
-        return "اكتب المعلومة اللي عايزني أحفظها."
-    with _DATA_LOCK:
-        memory = _load_memory()
-        memory.setdefault("facts", []).append({"fact": clean_fact, "timestamp": _local_timestamp()})
-        _save_memory(memory)
-    return f"حفظت المعلومة:\n{clean_fact}"
+        return "لم أحفظ المعلومة: النص فارغ أو يحتوي وسوم تفكير/أداة داخلية. أرسل حقيقة عادية من فضلك."
+    row = save_fact(clean_fact, metadata={"source": "remember_tool"})
+    return f"حفظت المعلومة في ذاكرة Supabase:\n{row['content']}"
 
 
 def tool_search_memory(query: str) -> str:
-    """Search saved facts case-insensitively and normalize Arabic digits."""
-    clean_query = _normalize_digits((query or "").strip()).casefold()
-    with _DATA_LOCK:
-        memory = _load_memory()
-    matches = []
-    for item in memory.get("facts", []):
-        value = item.get("fact", "") if isinstance(item, dict) else str(item)
-        if not clean_query or clean_query in _normalize_digits(value).casefold():
-            matches.append(value)
+    clean_query = clean_plain_text(_normalize_digits((query or "").strip())).casefold()
+    matches = [value for value in search_facts(query) if not clean_query or clean_query in _normalize_digits(value).casefold()]
     if not matches:
         return f"مفيش معلومات محفوظة بتطابق: {query}" if clean_query else "مفيش معلومات محفوظة لحد دلوقتي."
     return "لقيت المعلومات دي في الذاكرة:\n- " + "\n- ".join(matches)

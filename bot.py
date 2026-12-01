@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -32,6 +33,7 @@ def _build_telegram_application(token: str) -> Application:
     application.add_handler(CommandHandler("email", handle_email))
     application.add_handler(CommandHandler("services", handle_services))
     application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, reply_to_message))
+    application.add_error_handler(log_telegram_error)
     return application
 
 
@@ -107,6 +109,7 @@ def chat(request: ChatRequest) -> dict[str, str]:
 
 
 async def handle_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    del context
     message = update.effective_message
     if message is None:
         return
@@ -114,7 +117,8 @@ async def handle_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await message.reply_text("الأمر ده متاح للمالك بس.")
         return
     try:
-        answer = MongezAgent().respond(
+        answer = await asyncio.to_thread(
+            MongezAgent().respond,
             "افحص البريد",
             session_id=str(update.effective_chat.id if update.effective_chat else update.effective_user.id),
             is_owner=True,
@@ -122,15 +126,17 @@ async def handle_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await message.reply_text(answer)
     except Exception:
         logger.exception("Failed to handle /email for Telegram update %s", update.update_id)
-        await message.reply_text("حصلت مشكلة أثناء تنفيذ الأمر. حاول تاني بعد شوية.")
+        await message.reply_text("حصلت مشكلة أثناء تنفيذ الأمر. راجع سجل الخدمة لمعرفة السبب.")
 
 
 async def handle_services(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    del context
     message = update.effective_message
     if message is None:
         return
     try:
-        answer = MongezAgent().respond(
+        answer = await asyncio.to_thread(
+            MongezAgent().respond,
             "الخدمات",
             session_id=str(update.effective_chat.id if update.effective_chat else update.effective_user.id),
             is_owner=is_owner(update),
@@ -138,10 +144,11 @@ async def handle_services(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         await message.reply_text(answer)
     except Exception:
         logger.exception("Failed to handle /services for Telegram update %s", update.update_id)
-        await message.reply_text("حصلت مشكلة أثناء عرض الخدمات. حاول تاني بعد شوية.")
+        await message.reply_text("حصلت مشكلة أثناء عرض الخدمات. راجع سجل الخدمة لمعرفة السبب.")
 
 
 async def reply_to_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    del context
     message = update.effective_message
     if message is None or not message.text:
         return
@@ -149,7 +156,7 @@ async def reply_to_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     user = update.effective_user
     session_id = str(chat.id if chat is not None else user.id if user is not None else "unknown")
     try:
-        answer = await __import__("asyncio").to_thread(
+        answer = await asyncio.to_thread(
             MongezAgent().respond,
             message.text,
             session_id=session_id,
@@ -157,8 +164,24 @@ async def reply_to_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
         await message.reply_text(answer)
     except Exception:
-        logger.exception("Failed to handle Telegram message for session %s", session_id)
-        await message.reply_text("حصلت مشكلة أثناء معالجة رسالتك. حاول تاني بعد شوية.")
+        logger.exception(
+            "Failed to process Telegram message (update_id=%s, session=%s)",
+            update.update_id,
+            session_id,
+        )
+        await message.reply_text("حصلت مشكلة أثناء معالجة رسالتك. راجع سجل الخدمة لمعرفة السبب.")
+
+
+async def log_telegram_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Log exceptions escaping handlers, including their original traceback."""
+    logger.error(
+        "Unhandled Telegram update error (update=%r): %s",
+        update,
+        context.error,
+        exc_info=(type(context.error), context.error, context.error.__traceback__)
+        if context.error
+        else None,
+    )
 
 
 if __name__ == "__main__":

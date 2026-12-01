@@ -33,6 +33,7 @@ _PROVIDER_DEFAULTS = {
     "gemini": ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-2.0-flash"),
 }
 _GEMINI_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash")
+_UNSUPPORTED_CHAT_MODEL_TERMS = ("tts", "audio", "native-audio", "embedding", "imagen", "veo", "live")
 _TASK_STATUSES = {"open", "in_progress", "completed", "cancelled"}
 _HISTORY: dict[str, list[dict[str, Any]]] = {}
 _HISTORY_LOCK = threading.RLock()
@@ -71,8 +72,8 @@ def _provider_config() -> tuple[str, str, str]:
 def _task_tools() -> list[dict[str, Any]]:
     return [
         {"type": "function", "function": {"name": "list_tasks", "description": "اقرأ مهام المالك المسجلة في Supabase.", "parameters": {"type": "object", "properties": {"status": {"type": "string", "enum": sorted(_TASK_STATUSES)}}, "additionalProperties": False}}},
-        {"type": "function", "function": {"name": "add_task", "description": "أضف مهمة جديدة للمالك إلى جدول agent_tasks في Supabase. عند قول المستخدم أضف مهمة، استخرج نص المهمة وضعه في title.", "parameters": {"type": "object", "properties": {"title": {"type": "string", "description": "عنوان موجز للمهمة"}}, "required": ["title"], "additionalProperties": False}}},
-        {"type": "function", "function": {"name": "update_task", "description": "عدّل حالة مهمة موجودة بالـ UUID الذي حصلت عليه من list_tasks.", "parameters": {"type": "object", "properties": {"task_id": {"type": "string", "description": "UUID للمهمة"}, "status": {"type": "string", "enum": sorted(_TASK_STATUSES)}}, "required": ["task_id", "status"], "additionalProperties": False}}},
+        {"type": "function", "function": {"name": "add_task", "description": "أضف مهمة جديدة للمالك إلى جدول agent_tasks في Supabase.", "parameters": {"type": "object", "properties": {"title": {"type": "string", "description": "عنوان المهمة"}}, "required": ["title"], "additionalProperties": False}}},
+        {"type": "function", "function": {"name": "update_task", "description": "عدّل حالة مهمة موجودة بالـ UUID الذي حصلت عليه من list_tasks.", "parameters": {"type": "object", "properties": {"task_id": {"type": "string"}, "status": {"type": "string", "enum": sorted(_TASK_STATUSES)}}, "required": ["task_id", "status"], "additionalProperties": False}}},
         {"type": "function", "function": {"name": "remember", "description": "احفظ معلومة طلب المالك صراحةً تذكرها.", "parameters": {"type": "object", "properties": {"fact": {"type": "string"}}, "required": ["fact"], "additionalProperties": False}}},
         {"type": "function", "function": {"name": "search_memory", "description": "ابحث في ذاكرة المعلومات التي حفظها المالك.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"], "additionalProperties": False}}},
     ]
@@ -203,7 +204,7 @@ def _chat_completion(
         detail = error.read().decode("utf-8", errors="replace")[:1000]
         detail_lower = detail.lower()
         unavailable_hint = any(term in detail_lower for term in ("model not found", "model_not_found", "does not exist", "unavailable", "not supported"))
-        retryable = error.code in {404, 429, 500, 502, 503, 504} or (error.code == 400 and unavailable_hint)
+        retryable = error.code in {400, 404, 429, 500, 502, 503, 504} or (error.code == 400 and unavailable_hint)
         raise LLMProviderError(
             f"LLM provider request failed for model {model!r} (HTTP {error.code}): {detail}",
             retryable=retryable,
@@ -224,14 +225,35 @@ def _chat_completion(
     return answer
 
 
+def _is_chat_model(model: str) -> bool:
+    """Return whether a model name is suitable for text chat and tool calling."""
+    model_lower = model.lower()
+    return not any(term in model_lower for term in _UNSUPPORTED_CHAT_MODEL_TERMS)
+
+
+def _filter_chat_models(models: list[str], *, source: str) -> list[str]:
+    """Keep chat-capable candidates and log why other model names are skipped."""
+    eligible: list[str] = []
+    for model in models:
+        excluded_terms = [term for term in _UNSUPPORTED_CHAT_MODEL_TERMS if term in model.lower()]
+        if excluded_terms:
+            logger.info(
+                "Skipping non-chat LLM model (source=%s, model=%s, reason=name contains: %s)",
+                source, model, ", ".join(excluded_terms),
+            )
+            continue
+        eligible.append(model)
+    return list(dict.fromkeys(eligible))
+
+
 def _configured_fallback_models(provider: str) -> list[str]:
     configured = [item.strip() for item in os.getenv("LLM_FALLBACK_MODELS", "").split(",") if item.strip()]
     defaults = list(_GEMINI_FALLBACK_MODELS) if provider == "gemini" else []
-    return list(dict.fromkeys(configured + defaults))
+    return _filter_chat_models(list(dict.fromkeys(configured + defaults)), source="configured fallback")
 
 
 def _discover_available_models(base_url: str, key: str) -> list[str]:
-    """Best-effort discovery of compatible models exposed by the provider."""
+    """Best-effort discovery of compatible chat models exposed by the provider."""
     request = urllib.request.Request(
         f"{base_url}/models",
         headers={"Authorization": f"Bearer {key}", "Accept": "application/json"},
@@ -258,7 +280,7 @@ def _discover_available_models(base_url: str, key: str) -> list[str]:
             if model_id.startswith("models/"):
                 model_id = model_id[len("models/"):]
             discovered.append(model_id)
-    return list(dict.fromkeys(discovered))
+    return _filter_chat_models(list(dict.fromkeys(discovered)), source="provider /models")
 
 
 def _chat_completion_with_fallback(
@@ -269,9 +291,9 @@ def _chat_completion_with_fallback(
     tools: list[dict[str, Any]],
     provider: str,
 ) -> tuple[dict[str, Any], str]:
-    """Try the requested model, configured fallbacks, then discovered models."""
+    """Try the requested model, configured fallbacks, then discovered chat models."""
     attempted: set[str] = set()
-    candidates = [model, *_configured_fallback_models(provider)]
+    candidates = _filter_chat_models([model, *_configured_fallback_models(provider)], source="requested/configured")
     last_error: Exception | None = None
 
     while True:
@@ -296,8 +318,8 @@ def _chat_completion_with_fallback(
         if not discovered:
             if last_error is not None:
                 raise last_error
-            raise RuntimeError("No LLM models were available to try.")
-        logger.info("Discovered %d candidate model(s) from provider /models", len(discovered))
+            raise RuntimeError("No LLM chat models were available to try.")
+        logger.info("Discovered %d chat candidate model(s) from provider /models", len(discovered))
         candidates = discovered
 
 

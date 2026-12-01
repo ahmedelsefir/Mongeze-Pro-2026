@@ -12,13 +12,15 @@ python -m pip install -r requirements.txt
 
 - `TELEGRAM_TOKEN`: مطلوب لتفعيل polling لبوت Telegram.
 - `OWNER_TELEGRAM_IDS`: معرّف Telegram الرقمي للمالك (يمكن فصل عدة معرّفات بفواصل).
-- `EXTERNAL_SUPABASE_URL` و`EXTERNAL_SUPABASE_ANON_KEY`: إعدادات Supabase الأساسية لأدوات المهام. الأسماء القديمة `SUPABASE_URL` و`SUPABASE_ANON_KEY` مدعومة أيضاً.
-- `SUPABASE_SERVICE_ROLE_KEY`: اختياري للخادم فقط؛ إذا ضُبط يستخدمه بوت Python بدلاً من anon key. لا تضعه في عميل أو واجهة عامة، ولا تشاركه في السجلات.
-- طبّق migrations من `supabase/migrations` بالترتيب. يعتمد تخزين المهام على جدول `agent_tasks` وحقوله `id`, `title`, `status`, `tool_result`, `created_at`, `updated_at`.
+- `EXTERNAL_SUPABASE_URL` و`EXTERNAL_SUPABASE_ANON_KEY`: إعدادات Supabase الأساسية. الاسمان القديمان `SUPABASE_URL` و`SUPABASE_ANON_KEY` مدعومان.
+- `SUPABASE_SERVICE_ROLE_KEY`: اختياري للخادم فقط؛ لا تضعه في عميل أو واجهة عامة.
+- `EMBEDDING_API_KEY` أو `LLM_API_KEY`/مفتاح المزود: مطلوب لإنشاء متجهات الحقائق. يمكن تخصيص `EMBEDDING_API_BASE_URL` و`EMBEDDING_MODEL`، والأبعاد الافتراضية `EMBEDDING_DIMENSIONS=1536` يجب أن تطابق migration.
+- طبّق migrations من `supabase/migrations` بالترتيب. تتطلب ذاكرة الحقائق migration `20261201000000_add_agent_fact_embeddings.sql` (امتداد pgvector، `agent_facts.is_active` و`agent_facts.embedding vector(1536)`).
+- تخزين المهام يعتمد `agent_tasks.id` (UUID), `title`, `status`, `tool_result`, `created_at`, `updated_at`، وتحديثها يتطلب migration `20261129000000_allow_agent_task_updates.sql`.
 - `LLM_PROVIDER`: `openai` (افتراضي) أو `groq` أو `gemini`.
 - `LLM_API_KEY` أو مفتاح المزود (`OPENAI_API_KEY` / `GROQ_API_KEY` / `GEMINI_API_KEY`): مطلوب لإجابات المحادثة واستدعاء الأدوات.
-- `LLM_MODEL` و`LLM_BASE_URL`: اختياريان لتخصيص النموذج أو endpoint المتوافق مع OpenAI؛ عند تركهما فارغين تستخدم القيم الافتراضية للمزود.
-- `LLM_FALLBACK_MODELS`: اختياري؛ قائمة نماذج بديلة مفصولة بفواصل. عند استخدام Gemini، يجرب النظام تلقائياً `gemini-2.5-flash` ثم `gemini-2.0-flash` ثم `gemini-1.5-flash`، وبعدها يكتشف النماذج المتاحة من `/models` إذا لم ينجح أي نموذج.
+- `LLM_MODEL` و`LLM_BASE_URL`: اختياريان لتخصيص النموذج أو endpoint المتوافق مع OpenAI.
+- `LLM_FALLBACK_MODELS`: نماذج بديلة مفصولة بفواصل.
 - `PORT`: منفذ HTTP، افتراضياً `8000`.
 
 ```bash
@@ -31,7 +33,7 @@ export OPENAI_API_KEY="YOUR_LLM_KEY"
 uvicorn bot:app --host 0.0.0.0 --port 8000
 ```
 
-Gemini يستخدم OpenAI-compatible endpoint الافتراضي `generativelanguage.googleapis.com/v1beta/openai`، وGroq يستخدم `api.groq.com/openai/v1`. عند فشل معالجة رسالة Telegram أو أداة مهام، يسجل التطبيق الاستثناء والـ traceback والسبب في سجل الخدمة. لا تُرسل مفاتيح الأسرار أو محتوى بيانات الاعتماد إلى السجل.
+لا تُرسل مفاتيح الأسرار أو بيانات الاعتماد إلى السجل.
 
 ## API
 
@@ -40,6 +42,6 @@ Gemini يستخدم OpenAI-compatible endpoint الافتراضي `generativelan
 
 ## عقل منجز وأدواته
 
-النموذج يعالج الرسائل العادية أولاً، ويمكنه اختيار `list_tasks` و`add_task` و`update_task` للمالك فقط، أو `remember` و`search_memory`، وكذلك `get_services` و`create_order`. تحديث المهام يتطلب تطبيق migration `20261129000000_allow_agent_task_updates.sql`. أوامر مثل «أضف مهمة: ...» تُحوّل إلى إضافة سجل في `agent_tasks` مع حالة `open`، ولا يؤكد المساعد النجاح إلا بعد إرجاع سجل المهمة من Supabase.
+النموذج يعالج الرسائل العادية أولاً، ويمكنه اختيار `list_tasks` و`add_task` و`update_task` للمالك فقط، أو `remember` و`search_memory`، وكذلك `get_services` و`create_order`. أوامر مثل «أضف مهمة: ...» تحفظ في `agent_tasks` ولا يؤكد المساعد النجاح قبل إرجاع سجل المهمة من Supabase.
 
-بيانات العملاء والتذكيرات القديمة محلية في ملفات المشروع؛ حقول المهام الجديدة محفوظة في `agent_tasks` عبر Supabase.
+حقائق الذاكرة محفوظة في `agent_facts` بالأعمدة `id` UUID و`content` و`metadata` و`is_active` و`embedding` و`created_at`. الحقائق النشطة فقط تدخل سياق المالك أو تظهر في البحث؛ الحقائق أو الرسائل التي تحتوي وسوم `<thought>` أو `<|tool_call|>` لا تُحفظ أو تمرر كنص عادي. بيانات العملاء والتذكيرات والمهام المحلية القديمة تبقى في ملفاتها كما هي.

@@ -15,6 +15,7 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from agent import MongezAgent, is_owner
+from tools import tool_remember
 
 logging.basicConfig(
     level=os.getenv("LOG_LEVEL", "INFO").upper(),
@@ -29,19 +30,32 @@ class ChatRequest(BaseModel):
 
 
 def _clean_telegram_reply(text: str) -> str:
-    """Remove internal reasoning and plans before a reply reaches Telegram."""
+    """Remove internal reasoning and raw Markdown markers before sending to Telegram."""
     cleaned = re.sub(
         r"<(thought|thinking)\b[^>]*>.*?</\1\s*>",
         "",
         text,
         flags=re.IGNORECASE | re.DOTALL,
     )
-    # Keep line breaks around removed plan text so the rest of the response
-    # retains its original spacing and blank lines.
     cleaned = re.sub(r"^[ \t]*Plan\s*:[^\r\n]*", "", cleaned, flags=re.IGNORECASE | re.MULTILINE)
-    if not cleaned.strip():
+    # Telegram is sent without parse_mode, so strip raw Markdown delimiters.
+    cleaned = re.sub(r"\*{1,2}|_{1,2}|~~|`{1,3}", "", cleaned)
+    cleaned = re.sub(r"^[ \t]{0,3}#{1,6}[ \t]+", "", cleaned, flags=re.MULTILINE)
+    cleaned = re.sub(r"[ \t]+\n", "\n", cleaned)
+    cleaned = re.sub(r"\n{3,}", "\n\n", cleaned).strip()
+    if not cleaned:
         return "لم أتمكن من تجهيز رد مناسب."
     return cleaned
+
+
+def _requested_fact(text: str) -> str | None:
+    """Extract explicit remember/save commands so Telegram never relies on model claims."""
+    match = re.match(
+        r"^\s*(?:remember|save(?:\s+(?:this\s+)?fact)?|احفظ(?:لي)?(?:\s+المعلومة)?|تذكر(?:\s+أن)?|سجل(?:\s+عندك)?)\s*[:：،,-]?\s*(.*?)\s*$",
+        text,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    return match.group(1).strip() if match else None
 
 
 def _build_telegram_application(token: str) -> Application:
@@ -194,6 +208,15 @@ async def reply_to_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     user = update.effective_user
     session_id = str(chat.id if chat is not None else user.id if user is not None else "unknown")
     try:
+        if is_owner(update):
+            fact = _requested_fact(message.text)
+            if fact is not None:
+                if not fact:
+                    await message.reply_text("اكتب المعلومة بعد أمر الحفظ؛ لم يتم إدراج أي شيء.")
+                    return
+                answer = await asyncio.to_thread(tool_remember, fact)
+                await message.reply_text(_clean_telegram_reply(answer))
+                return
         answer = await asyncio.to_thread(
             MongezAgent().respond,
             message.text,
@@ -201,13 +224,14 @@ async def reply_to_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             is_owner=is_owner(update),
         )
         await message.reply_text(_clean_telegram_reply(answer))
-    except Exception:
+    except Exception as error:
         logger.exception(
             "Failed to process Telegram message (update_id=%s, session=%s)",
             update.update_id,
             session_id,
         )
-        await message.reply_text("حصلت مشكلة أثناء معالجة رسالتك. راجع سجل الخدمة لمعرفة السبب.")
+        detail = _clean_telegram_reply(f"تعذر تنفيذ الطلب. السبب: {type(error).__name__}: {error}")
+        await message.reply_text(detail)
 
 
 async def log_telegram_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:

@@ -9,6 +9,9 @@ import threading
 from datetime import date, datetime
 from pathlib import Path
 
+from supabase_memory import list_facts as _list_supabase_facts
+from supabase_memory import save_fact as _save_supabase_fact
+
 BASE_DIR = Path(__file__).resolve().parent
 MEMORY_PATH = BASE_DIR / "memory.json"
 ORDERS_PATH = BASE_DIR / "orders.txt"
@@ -181,7 +184,7 @@ def calculate_price(items) -> str:
         if value < 0:
             return "الأسعار لازم تكون أرقام موجبة أو صفر."
         total += value
-        lines.append(f"��� {label}: {value:g} جنيه")
+        lines.append(f"• {label}: {value:g} جنيه")
     return "التكلفة حسب الأسعار اللي بعتها:\n" + "\n".join(lines) + f"\nالإجمالي: {total:g} جنيه"
 
 
@@ -207,7 +210,7 @@ def list_tasks() -> str:
         try:
             lines = [line.strip() for line in TASKS_PATH.read_text(encoding="utf-8").splitlines() if line.strip()]
         except OSError:
-            return "تعذر قراءة المهام حالي��ً."
+            return "تعذر قراءة المهام حالياً."
     if not lines:
         return "مفيش مهام مسجلة لحد دلوقتي."
     return "المهام المسجلة:\n" + "\n".join(f"• {_normalize_digits(line)}" for line in lines)
@@ -263,27 +266,29 @@ def tool_fix_code(code: str) -> str:
 
 
 def tool_remember(fact: str) -> str:
-    """Save a personal fact in memory.json."""
+    """Save a fact to public.agent_facts and report the inserted row or failure."""
     clean_fact = _normalize_digits((fact or "").strip())
     if not clean_fact:
         return "اكتب المعلومة اللي عايزني أحفظها."
-    with _DATA_LOCK:
-        memory = _load_memory()
-        memory.setdefault("facts", []).append({"fact": clean_fact, "timestamp": _local_timestamp()})
-        _save_memory(memory)
-    return f"حفظت المعلومة:\n{clean_fact}"
+    try:
+        row = _save_supabase_fact(clean_fact)
+    except Exception as error:
+        return f"❌ فشل حفظ المعلومة في Supabase (public.agent_facts). السبب: {type(error).__name__}: {error}"
+    return (
+        "✅ تم حفظ المعلومة في Supabase (public.agent_facts):\n"
+        f"{row['content']}\n"
+        f"معرّف الصف: {row['id']}\n"
+        f"وقت الإدراج: {row['created_at']}"
+    )
 
 
 def tool_search_memory(query: str) -> str:
-    """Search saved facts case-insensitively and normalize Arabic digits."""
-    clean_query = _normalize_digits((query or "").strip()).casefold()
-    with _DATA_LOCK:
-        memory = _load_memory()
-    matches = []
-    for item in memory.get("facts", []):
-        value = item.get("fact", "") if isinstance(item, dict) else str(item)
-        if not clean_query or clean_query in _normalize_digits(value).casefold():
-            matches.append(value)
-    if not matches:
+    """Search facts stored in public.agent_facts."""
+    clean_query = _normalize_digits((query or "").strip())
+    try:
+        rows = _list_supabase_facts(clean_query)
+    except Exception as error:
+        return f"❌ تعذر البحث في ذاكرة Supabase (public.agent_facts). السبب: {type(error).__name__}: {error}"
+    if not rows:
         return f"مفيش معلومات محفوظة بتطابق: {query}" if clean_query else "مفيش معلومات محفوظة لحد دلوقتي."
-    return "لقيت المعلومات دي في الذاكرة:\n- " + "\n- ".join(matches)
+    return "المعلومات المحفوظة في Supabase:\n" + "\n".join(f"• {row['content']}" for row in rows)

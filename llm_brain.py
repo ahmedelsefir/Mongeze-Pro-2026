@@ -42,6 +42,7 @@ _PROVIDER_DEFAULTS = {
     "openai": ("https://api.openai.com/v1", "gpt-4o-mini"),
     "groq": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
     "gemini": (_GEMINI_BASE_URL, "gemini-2.5-flash"),
+    "openrouter": (_OPENROUTER_BASE_URL, "openrouter/free"),
 }
 _GEMINI_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-2.5-flash-lite")
 _OPENROUTER_DEFAULT_MODEL = "openrouter/free"

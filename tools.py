@@ -292,3 +292,32 @@ def tool_search_memory(query: str) -> str:
     if not rows:
         return f"مفيش معلومات محفوظة بتطابق: {query}" if clean_query else "مفيش معلومات محفوظة لحد دلوقتي."
     return "المعلومات المحفوظة في Supabase:\n" + "\n".join(f"• {row['content']}" for row in rows)
+
+
+def tool_check_important_emails() -> str:
+    """Check recent unread email safely and return important summaries and reply drafts."""
+    if os.getenv("EMAIL_AUTO_REPLY", "false").strip().casefold() in {"1", "true", "yes", "on"}:
+        return "⛔ أوقفت فحص البريد لأن الرد التلقائي مفعّل. عطّله أولاً لضمان عرض المسودات دون إرسالها."
+
+    try:
+        from email_triage import format_outcomes, process_unread_emails
+
+        return format_outcomes(process_unread_emails())
+    except Exception as error:
+        return f"❌ تعذر فحص البريد حالياً ({type(error).__name__})."
+
+
+def tool_approve_and_send_email_reply(message_id: str) -> str:
+    """Send only the saved pending reply identified by the user's approval."""
+    clean_message_id = str(message_id or "").strip().strip("<>").strip()
+    if not clean_message_id:
+        return "ابعت معرّف الرسالة للموافقة على مسودة الرد وإرسالها."
+
+    try:
+        from email_triage import approve_and_send
+
+        if not approve_and_send(clean_message_id):
+            return "لم أرسل أي رد: لا توجد مسودة معلّقة للموافقة بهذا المعرّف، أو سبق التعامل معها."
+        return f"✅ تم إرسال الرد المعتمد على الرسالة: {clean_message_id}"
+    except Exception as error:
+        return f"❌ تعذر إرسال الرد ({type(error).__name__})."

@@ -18,6 +18,8 @@ from tools import (
     list_tasks,
     list_today_jobs,
     remind_me,
+    tool_approve_and_send_email_reply,
+    tool_check_important_emails,
     tool_explain_code,
     tool_fix_code,
     tool_get_services,
@@ -139,11 +141,21 @@ class MongezAgent:
 
     @staticmethod
     def check_gmail() -> str:
-        return "أرسل نص الرسالة وسأساعدك في فهمها وصياغة مسودة للمراجعة؛ لا أفتح البريد أو أرسل رسائل."
+        return tool_check_important_emails()
 
     @staticmethod
-    def draft_email(email_id: str, reply_text: str) -> dict[str, str]:
-        return {"email_id": email_id, "draft": reply_text, "status": "awaiting_owner_review", "sent": "false"}
+    def draft_email(email_id: str, reply_text: str = "") -> dict[str, str]:
+        if reply_text:
+            return {"email_id": email_id, "draft": reply_text, "status": "awaiting_owner_review", "sent": "false"}
+        result = tool_approve_and_send_email_reply(email_id)
+        sent_ok = result.startswith("✅")
+        return {
+            "email_id": email_id,
+            "draft": reply_text,
+            "status": "sent" if sent_ok else "pending_or_failed",
+            "sent": "true" if sent_ok else "false",
+            "detail": result,
+        }
 
 
 def route_message(text: str, update: Any = None) -> str:

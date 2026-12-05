@@ -16,22 +16,21 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
-
       - name: Install
         run: pip install -r requirements.txt
-
-      - name: Test - هل ملف tools.py فيه دالة save_reply_to_supabase ؟
+      - name: Test - هل كل الملفات شغالة صح ؟
         run: |
           python -c "import tools; print('tools.py شغال صح')"
           python -c "import bot; print('bot.py شغال صح')"
-
-      - name: Test - هل ملف agent.py شغال ؟
-        run: python -c "import agent; print('agent.py شغال صح')"
+          python -c "import agent; print('agent.py شغال صح')"
+          python -c "import email_triage; print('email_triage.py شغال صح')"
+          python -c "import supabase_memory; print('supabase_memory.py شغال صح')"
+          python -c "from email_triage import call_model; print('دالة call_model موجودة صح')"
+          python -c "from tools import save_reply_to_supabase; print('دالة save_reply_to_supabase موجودة صح')"
 
   # ============ 2 - CD : نشر مستمر + تشغيل البوت 24 ساعة ============
   run-bot:
@@ -40,20 +39,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-
       - name: Set up Node.js
         uses: actions/setup-node@v4
         with:
           node-version: '24'
-
       - name: Set up Python
         uses: actions/setup-python@v6
         with:
           python-version: '3.11'
-
       - name: Install
         run: pip install -r requirements.txt
-
       - name: Run Bot - منجيز يشتغل 24 ساعة باذن الله
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
@@ -61,12 +56,14 @@ jobs:
           EXTERNAL_SUPABASE_URL: ${{ secrets.EXTERNAL_SUPABASE_URL }}
           EXTERNAL_SUPABASE_ANON_KEY: ${{ secrets.EXTERNAL_SUPABASE_ANON_KEY }}
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
-          LLM_PROVIDER: ${{ secrets.LLM_PROVIDER }}
-          LLM_BASE_URL: ${{ secrets.LLM_BASE_URL }}
-          LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
-          LLM_MODEL: ${{ secrets.LLM_MODEL }}
+          # الموديل الجديد الصح - اللي OpenRouter لسه شغال بيه
+          LLM_PROVIDER: openrouter
+          LLM_BASE_URL: https://openrouter.ai/api/v1
+          LLM_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          # Gmail API - اللي احنا عملناه من شوية
+          LLM_MODEL: google/gemma-4-3b-it:free
+          OPENROUTER_MODEL: google/gemma-4-3b-it:free
+          # Gmail API
           GMAIL_CLIENT_ID_PERSONAL: ${{ secrets.GMAIL_CLIENT_ID_PERSONAL }}
           GMAIL_CLIENT_SECRET_PERSONAL: ${{ secrets.GMAIL_CLIENT_SECRET_PERSONAL }}
           # Email IMAP / SMTP
@@ -81,6 +78,6 @@ jobs:
           EMAIL_SMTP_HOST: smtp.gmail.com
           EMAIL_SMTP_PORT: "587"
           # المرحلة الأولى والتانية: false يعني منجيز يعمل مسودة ويستنى موافقتك
-          # المرحلة التالتة: بعد ما نتأكد ان منجيز بيرد صح 100% وبيسجل الردود في Supabase، هنغيرها لـ true يعني منجيز يرد لوحده 24 ساعة
+          # المرحلة التالتة: بعد ما نتأكد ان منجيز بيرد صح 100% وبيسجل الردود في Supabase، هنغيرها لـ true
           EMAIL_AUTO_REPLY: "false"
         run: python bot.py

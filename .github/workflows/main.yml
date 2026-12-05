@@ -10,7 +10,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  # ============ 1 - CI : اختبار مستمر ============
+  # ============ 1 - CI : اختبار مستمر ==========
   test:
     name: 1 - اختبار منجيز
     runs-on: ubuntu-latest
@@ -29,10 +29,11 @@ jobs:
           python -c "import agent; print('agent.py شغال صح')"
           python -c "import email_triage; print('email_triage.py شغال صح')"
           python -c "import supabase_memory; print('supabase_memory.py شغال صح')"
-          python -c "from email_triage import call_model; print('دالة call_model موجودة صح')"
-          python -c "from tools import save_reply_to_supabase; print('دالة save_reply_to_supabase موجودة صح')"
+          python -c "from email_triage import analyze_critical_email, approve_and_send, process_unread_emails; print('دوال email_triage موجودة صح')"
+          python -c "from tools import tool_remember, tool_search_memory; print('دوال الذاكرة موجودة صح')"
+          python -m unittest discover -s tests -v
 
-  # ============ 2 - CD : نشر مستمر + تشغيل البوت 24 ساعة ============
+  # ============ 2 - CD : نشر مستمر + تشغيل البوت 24 ساعة ==========
   run-bot:
     name: 2 - تشغيل بوت منجيز
     needs: test

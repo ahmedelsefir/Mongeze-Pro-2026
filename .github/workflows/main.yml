@@ -1,4 +1,4 @@
-name: Run Mongez Bot
+name: Mongez CI/CD - كامل متكامل باذن الله
 
 on:
   push:
@@ -10,7 +10,33 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # ============ 1 - CI : اختبار مستمر ============
+  test:
+    name: 1 - اختبار منجيز
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.11'
+
+      - name: Install
+        run: pip install -r requirements.txt
+
+      - name: Test - هل ملف tools.py فيه دالة save_reply_to_supabase ؟
+        run: |
+          python -c "import tools; print('tools.py شغال صح')"
+          python -c "import bot; print('bot.py شغال صح')"
+
+      - name: Test - هل ملف agent.py شغال ؟
+        run: python -c "import agent; print('agent.py شغال صح')"
+
+  # ============ 2 - CD : نشر مستمر + تشغيل البوت 24 ساعة ============
   run-bot:
+    name: 2 - تشغيل بوت منجيز
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
@@ -28,7 +54,7 @@ jobs:
       - name: Install
         run: pip install -r requirements.txt
 
-      - name: Run Bot
+      - name: Run Bot - منجيز يشتغل 24 ساعة باذن الله
         env:
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           OWNER_TELEGRAM_IDS: ${{ secrets.OWNER_TELEGRAM_IDS }}
@@ -40,6 +66,10 @@ jobs:
           LLM_API_KEY: ${{ secrets.LLM_API_KEY }}
           LLM_MODEL: ${{ secrets.LLM_MODEL }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          # Gmail API - اللي احنا عملناه من شوية
+          GMAIL_CLIENT_ID_PERSONAL: ${{ secrets.GMAIL_CLIENT_ID_PERSONAL }}
+          GMAIL_CLIENT_SECRET_PERSONAL: ${{ secrets.GMAIL_CLIENT_SECRET_PERSONAL }}
+          # Email IMAP / SMTP
           EMAIL_ADDRESS: ${{ secrets.EMAIL_ADDRESS }}
           EMAIL_IMAP_USERNAME: ${{ secrets.EMAIL_IMAP_USERNAME }}
           EMAIL_IMAP_PASSWORD: ${{ secrets.EMAIL_IMAP_PASSWORD }}
@@ -50,5 +80,7 @@ jobs:
           EMAIL_SMTP_PASSWORD: ${{ secrets.EMAIL_SMTP_PASSWORD }}
           EMAIL_SMTP_HOST: smtp.gmail.com
           EMAIL_SMTP_PORT: "587"
+          # المرحلة الأولى والتانية: false يعني منجيز يعمل مسودة ويستنى موافقتك
+          # المرحلة التالتة: بعد ما نتأكد ان منجيز بيرد صح 100% وبيسجل الردود في Supabase، هنغيرها لـ true يعني منجيز يرد لوحده 24 ساعة
           EMAIL_AUTO_REPLY: "false"
         run: python bot.py

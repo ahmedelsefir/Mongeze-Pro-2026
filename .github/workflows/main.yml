@@ -34,7 +34,7 @@ jobs:
         run: python -m compileall -q bot.py llm_brain.py tools.py
 
       - name: Check imports and undefined names
-        run: ruff check --select F401,F821,E999 bot.py llm_brain.py tools.py
+        run: ruff check --select F401,F821 bot.py llm_brain.py tools.py
 
       - name: Verify application imports
         run: python -c "import bot, llm_brain, tools"

@@ -9,6 +9,8 @@ import threading
 from datetime import date, datetime
 from pathlib import Path
 
+from pydantic import BaseModel, Field, ValidationError, field_validator
+
 from supabase_memory import list_facts as _list_supabase_facts
 from supabase_memory import save_fact as _save_supabase_fact
 
@@ -20,6 +22,30 @@ CLIENTS_PATH = BASE_DIR / "data.csv"
 REMINDERS_PATH = BASE_DIR / "reminders.jsonl"
 _DATA_LOCK = threading.RLock()
 _ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+
+
+class ClientOrderSchema(BaseModel):
+    """Structured validation for client service orders (maps to customer_name, place, service)."""
+
+    name: str = Field(..., min_length=1, description="اسم العميل")
+    area: str = Field(..., min_length=1, description="منطقة أو مكان العميل")
+    service: str = Field(..., min_length=1, description="الخدمة المطلوبة")
+
+    @field_validator("name", "area", "service", mode="before")
+    @classmethod
+    def _clean_text(cls, value) -> str:
+        return "" if value is None else str(value).strip()
+
+
+class TaskItemSchema(BaseModel):
+    """Structured validation for task items."""
+
+    task: str = Field(..., min_length=1, description="نص المهمة")
+
+    @field_validator("task", mode="before")
+    @classmethod
+    def _clean_task(cls, value) -> str:
+        return _normalize_digits("" if value is None else str(value).strip())
 
 
 def _normalize_digits(value: str) -> str:
@@ -61,7 +87,16 @@ def tool_get_services() -> str:
 
 def add_client(name: str, area: str, service: str) -> str:
     """Append a client to the existing CSV without replacing training data."""
-    client = {"name": (name or "").strip(), "area": (area or "").strip(), "service": (service or "").strip()}
+    try:
+        validated = ClientOrderSchema(name=name, area=area, service=service)
+    except ValidationError:
+        return "لازم تبعت الاسم والمنطقة والخدمة عشان أسجل العميل."
+
+    client = {
+        "name": validated.name,
+        "area": validated.area,
+        "service": validated.service,
+    }
     if not all(client.values()):
         return "لازم تبعت الاسم والمنطقة والخدمة عشان أسجل العميل."
 
@@ -190,7 +225,11 @@ def calculate_price(items) -> str:
 
 def tool_organize_tasks(task: str) -> str:
     """Append a personal task to tasks.txt."""
-    clean_task = _normalize_digits((task or "").strip())
+    try:
+        validated = TaskItemSchema(task=task)
+    except ValidationError:
+        return "ابعت المهمة اللي عايز تنظمها."
+    clean_task = validated.task
     if not clean_task:
         return "ابعت المهمة اللي عايز تنظمها."
     with _DATA_LOCK:

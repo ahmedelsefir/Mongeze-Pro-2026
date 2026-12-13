@@ -1,6 +1,8 @@
-name: Telegram Bot Polling
+name: Mongez Bot Runtime
 
 on:
+  push:
+    branches: [master]
   workflow_dispatch:
   schedule:
     - cron: "0 */6 * * *"
@@ -55,9 +57,32 @@ jobs:
           PYTHONUNBUFFERED: "1"
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           OWNER_TELEGRAM_IDS: ${{ secrets.OWNER_TELEGRAM_IDS }}
+
+          LLM_PROVIDER: openrouter
+          LLM_BASE_URL: https://openrouter.ai/api/v1
+          LLM_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          LLM_MODEL: openrouter/free
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          OPENROUTER_MODEL: openrouter/free
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
-          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+
+          EXTERNAL_SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          EXTERNAL_SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_KEY }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_KEY }}
-          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+
+          GMAIL_CLIENT_ID_PERSONAL: ${{ secrets.GMAIL_CLIENT_ID_PERSONAL }}
+          GMAIL_CLIENT_SECRET_PERSONAL: ${{ secrets.GMAIL_CLIENT_SECRET_PERSONAL }}
+          EMAIL_ADDRESS: ${{ secrets.EMAIL_ADDRESS }}
+          EMAIL_IMAP_USERNAME: ${{ secrets.EMAIL_IMAP_USERNAME }}
+          EMAIL_IMAP_PASSWORD: ${{ secrets.EMAIL_IMAP_PASSWORD }}
+          EMAIL_IMAP_HOST: imap.gmail.com
+          EMAIL_IMAP_PORT: "993"
+          EMAIL_IMAP_MAILBOX: INBOX
+          EMAIL_SMTP_USERNAME: ${{ secrets.EMAIL_SMTP_USERNAME }}
+          EMAIL_SMTP_PASSWORD: ${{ secrets.EMAIL_SMTP_PASSWORD }}
+          EMAIL_SMTP_HOST: smtp.gmail.com
+          EMAIL_SMTP_PORT: "587"
+          EMAIL_AUTO_REPLY: "false"

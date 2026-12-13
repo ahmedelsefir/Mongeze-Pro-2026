@@ -50,6 +50,14 @@ jobs:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_SPACE_REPO: ${{ secrets.HF_SPACE_REPO }}
         run: |
+          if [ -z "$HF_TOKEN" ]; then
+            echo "::error::HF_TOKEN secret is missing or empty; cannot sync to Hugging Face Space."
+            exit 1
+          fi
+          if [ -z "$HF_SPACE_REPO" ]; then
+            echo "::error::HF_SPACE_REPO secret is missing or empty; expected a Hugging Face Space repository ID."
+            exit 1
+          fi
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           auth=$(printf 'user:%s' "$HF_TOKEN" | base64 -w0)

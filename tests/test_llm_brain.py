@@ -9,7 +9,21 @@ class LLMRetryAndToolTests(unittest.TestCase):
     def setUp(self):
         llm_brain._HISTORY.clear()
 
-    @patch.dict("os.environ", {"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "gemini-key", "OPENROUTER_API_KEY": "router-key"}, clear=True)
+    @patch.dict("os.environ", {"OPENROUTER_API_KEY": "router-key"}, clear=True)
+    def test_openrouter_is_the_default_provider_and_model(self):
+        self.assertEqual(
+            llm_brain._provider_config(),
+            ("https://openrouter.ai/api/v1", "router-key", "openrouter/free"),
+        )
+
+    @patch.dict("os.environ", {"LLM_FALLBACK_MODELS": "custom/one:free, custom/two:free"}, clear=True)
+    def test_fallback_models_can_be_configured(self):
+        self.assertEqual(
+            llm_brain._configured_fallback_models(),
+            ["custom/one:free", "custom/two:free"],
+        )
+
+    @patch.dict("os.environ", {"LLM_PROVIDER": "openrouter", "GEMINI_API_KEY": "gemini-key", "OPENROUTER_API_KEY": "router-key"}, clear=True)
     @patch("llm_brain._execute_tool", return_value="services-result")
     @patch("llm_brain.time.sleep")
     @patch("llm_brain._chat_completion")
@@ -32,7 +46,7 @@ class LLMRetryAndToolTests(unittest.TestCase):
         execute_tool.assert_called_once_with("get_services", {}, False)
         self.assertEqual(chat.call_args_list[2].args[3][-1]["role"], "tool")
 
-    @patch.dict("os.environ", {"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "gemini-key", "OPENROUTER_API_KEY": "router-key"}, clear=True)
+    @patch.dict("os.environ", {"LLM_PROVIDER": "openrouter", "GEMINI_API_KEY": "gemini-key", "OPENROUTER_API_KEY": "router-key"}, clear=True)
     @patch("llm_brain._execute_tool", return_value="services-result")
     @patch("llm_brain._chat_completion")
     def test_404_moves_to_next_model_without_retry_and_keeps_tools(self, chat, execute_tool):
@@ -47,10 +61,35 @@ class LLMRetryAndToolTests(unittest.TestCase):
 
         self.assertEqual(reply, "الخدمات متاحة.")
         self.assertEqual(chat.call_count, 3)
-        self.assertEqual(chat.call_args_list[0].args[2], "gemini-2.5-flash")
-        self.assertEqual(chat.call_args_list[1].args[2], "gemini-2.5-flash-lite")
+        self.assertEqual(chat.call_args_list[0].args[2], "openrouter/free")
+        self.assertEqual(chat.call_args_list[1].args[2], "meta/muse-ember-1.1:free")
         self.assertEqual(chat.call_args_list[0].args[4], chat.call_args_list[1].args[4])
         execute_tool.assert_called_once_with("get_services", {}, False)
+
+    @patch.dict("os.environ", {"LLM_PROVIDER": "openrouter", "GEMINI_API_KEY": "gemini-key", "OPENROUTER_API_KEY": "router-key"}, clear=True)
+    @patch("llm_brain._chat_completion")
+    def test_all_openrouter_models_fail_then_uses_direct_gemini(self, chat):
+        chat.side_effect = [
+            *[llm_brain.LLMProviderError("unavailable", retryable=False, status=404) for _ in range(4)],
+            {"content": "Gemini response"},
+        ]
+
+        answer, model = llm_brain._chat_completion_with_fallback(
+            "https://openrouter.ai/api/v1",
+            "router-key",
+            "openrouter/free",
+            [{"role": "user", "content": "hello"}],
+            [],
+            "openrouter",
+        )
+
+        self.assertEqual(answer["content"], "Gemini response")
+        self.assertEqual(model, "gemini-2.5-flash")
+        self.assertEqual(chat.call_args_list[-1].args[:3], (
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini-key",
+            "gemini-2.5-flash",
+        ))
 
     def test_thinking_tags_are_removed_from_history(self):
         self.assertEqual(llm_brain._clean_message({"role": "assistant", "content": "hello <think>private reasoning</think> world"})["content"], "hello  world")

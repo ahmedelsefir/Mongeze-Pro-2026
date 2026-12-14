@@ -1,6 +1,7 @@
 """Persistent local tools used by MongezAgent; no paid services are required."""
 
 import ast
+import base64
 import csv
 import json
 import os
@@ -8,6 +9,9 @@ import re
 import threading
 from datetime import date, datetime
 from pathlib import Path
+from urllib.error import HTTPError, URLError
+from urllib.parse import quote
+from urllib.request import Request, urlopen
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
@@ -20,6 +24,9 @@ ORDERS_PATH = BASE_DIR / "orders.txt"
 TASKS_PATH = BASE_DIR / "tasks.txt"
 CLIENTS_PATH = BASE_DIR / "data.csv"
 REMINDERS_PATH = BASE_DIR / "reminders.jsonl"
+_GITHUB_REPOSITORY = "ahmedelsefir/Mongeze-Pro-2026"
+_GITHUB_API_BASE = f"https://api.github.com/repos/{_GITHUB_REPOSITORY}"
+_MAX_REPO_OUTPUT_CHARS = 6000
 _DATA_LOCK = threading.RLock()
 _ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
 
@@ -54,6 +61,125 @@ def _normalize_digits(value: str) -> str:
 
 def _local_timestamp() -> str:
     return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _validate_repo_path(path: str, *, required: bool = False) -> str:
+    if not isinstance(path, str):
+        raise ValueError("مسار المستودع يجب أن يكون نصاً.")
+    if path.startswith("/") or "\\" in path or "\0" in path:
+        raise ValueError("استخدم مساراً نسبياً داخل المستودع بدون / في البداية أو شرطات عكسية.")
+    normalized = path.rstrip("/")
+    if any(part in {".", ".."} for part in normalized.split("/")):
+        raise ValueError("المسار يجب أن يبقى داخل المستودع.")
+    if required and not normalized:
+        raise ValueError("حدد مسار الملف المطلوب قراءته.")
+    return normalized
+
+
+def _github_api_get(endpoint: str, *, accept: str = "application/vnd.github+json",
+                    max_bytes: int | None = None) -> bytes:
+    token = os.getenv("GITHUB_TOKEN", "").strip()
+    if not token:
+        raise RuntimeError("متغير البيئة GITHUB_TOKEN غير مضبوط؛ تعذر قراءة ملفات المستودع.")
+    request = Request(
+        f"{_GITHUB_API_BASE}/{endpoint.lstrip('/')}",
+        headers={
+            "Accept": accept,
+            "Authorization": f"Bearer {token}",
+            "User-Agent": "Mongeze-Read-Only-Repository-Tools",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with urlopen(request, timeout=20) as response:
+            return response.read() if max_bytes is None else response.read(max_bytes + 1)
+    except HTTPError as error:
+        if error.code == 404:
+            raise FileNotFoundError(
+                "المسار غير موجود، أو أن GITHUB_TOKEN لا يملك صلاحية قراءة المستودع."
+            ) from error
+        if error.code in {401, 403}:
+            raise PermissionError(
+                f"رفض GitHub الوصول (HTTP {error.code})؛ تحقق من صلاحية Contents: read في GITHUB_TOKEN."
+            ) from error
+        detail = error.read(500).decode("utf-8", errors="replace")
+        raise RuntimeError(f"تعذر طلب GitHub REST API (HTTP {error.code}): {detail}") from error
+    except (URLError, TimeoutError) as error:
+        reason = error.reason if isinstance(error, URLError) else error
+        raise RuntimeError(f"تعذر الاتصال بـ GitHub REST API: {reason}") from error
+
+
+def list_repo_files(path: str = "") -> str:
+    """List files and directories at a path in the configured read-only GitHub repository."""
+    try:
+        repo_path = _validate_repo_path(path)
+        endpoint = "contents"
+        if repo_path:
+            endpoint += "/" + quote(repo_path, safe="/")
+        entries = json.loads(_github_api_get(endpoint).decode("utf-8"))
+        if not isinstance(entries, list):
+            return f"المسار «{repo_path}» ليس مجلداً داخل المستودع."
+        lines = []
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            kind = "مجلد" if entry.get("type") == "dir" else "ملف"
+            lines.append(f"{kind}: {entry.get('path', entry.get('name', ''))}")
+        if not lines:
+            return f"المجلد «{repo_path or '/'}» فارغ."
+        result = "محتويات المستودع:\n"
+        included = []
+        for line in lines:
+            candidate = result + "\n".join((*included, line))
+            if len(candidate) > _MAX_REPO_OUTPUT_CHARS:
+                break
+            included.append(line)
+        result += "\n".join(included)
+        omitted = len(lines) - len(included)
+        if omitted:
+            result += f"\n... تم اختصار القائمة؛ هناك {omitted} عناصر أخرى."
+        return result
+    except (FileNotFoundError, PermissionError, RuntimeError, ValueError, json.JSONDecodeError) as error:
+        return f"تعذر عرض ملفات المستودع: {error}"
+
+
+def read_repo_file(file_path: str) -> str:
+    """Read a UTF-8 text file from the configured repository without modifying it."""
+    try:
+        repo_path = _validate_repo_path(file_path, required=True)
+        endpoint = "contents/" + quote(repo_path, safe="/")
+        metadata = json.loads(_github_api_get(endpoint).decode("utf-8"))
+        if not isinstance(metadata, dict) or metadata.get("type") != "file":
+            return f"المسار «{repo_path}» ليس ملفاً نصياً عادياً في المستودع."
+
+        if metadata.get("encoding") == "base64" and isinstance(metadata.get("content"), str):
+            raw_content = base64.b64decode(metadata["content"])
+            was_byte_truncated = False
+        else:
+            sha = metadata.get("sha")
+            if not isinstance(sha, str) or not sha:
+                return f"تعذر قراءة «{repo_path}»: لم يُرجع GitHub معرّف الملف اللازم."
+            raw_content = _github_api_get(
+                f"git/blobs/{quote(sha, safe='')}",
+                accept="application/vnd.github.raw+json",
+                max_bytes=_MAX_REPO_OUTPUT_CHARS * 4,
+            )
+            was_byte_truncated = len(raw_content) > _MAX_REPO_OUTPUT_CHARS * 4
+
+        if b"\0" in raw_content[:8192]:
+            return f"الملف «{repo_path}» يبدو ثنائياً وليس ملفاً نصياً."
+        try:
+            content = raw_content.decode("utf-8-sig", errors="ignore" if was_byte_truncated else "strict")
+        except UnicodeDecodeError:
+            return f"الملف «{repo_path}» ليس نصاً بترميز UTF-8 قابلاً للعرض."
+        was_truncated = len(content) > _MAX_REPO_OUTPUT_CHARS or was_byte_truncated
+        if len(content) > _MAX_REPO_OUTPUT_CHARS:
+            content = content[:_MAX_REPO_OUTPUT_CHARS]
+        if was_truncated:
+            content += "\n\n... تم اختصار الملف لتقليل حجم السياق."
+        return f"محتوى {repo_path}:\n{content}"
+    except (FileNotFoundError, PermissionError, RuntimeError, ValueError, json.JSONDecodeError) as error:
+        return f"تعذر قراءة الملف من المستودع: {error}"
 
 
 def _load_memory() -> dict:

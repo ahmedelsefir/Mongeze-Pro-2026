@@ -55,7 +55,13 @@ _PROVIDER_DEFAULTS = {
     "gemini": (_GEMINI_BASE_URL, "gemini-2.5-flash"),
     "openrouter": (_OPENROUTER_BASE_URL, "openrouter/free"),
 }
-_GEMINI_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-2.5-flash-lite")
+_OPENROUTER_FALLBACK_MODELS = (
+    "openrouter/free",
+    "meta/muse-ember-1.1:free",
+    "nvidia/nemotron-3.5-lightning:free",
+    "google/gemma-4-31b-it:free",
+)
+_GEMINI_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-2.0-flash")
 _OPENROUTER_DEFAULT_MODEL = "openrouter/free"
 _UNSUPPORTED_CHAT_MODEL_TERMS = ("tts", "audio", "native-audio", "embedding", "imagen", "veo", "live")
 _TASK_STATUSES = {"open", "in_progress", "completed", "cancelled"}
@@ -110,7 +116,7 @@ class LLMProviderError(RuntimeError):
 
 
 def _provider_config() -> tuple[str, str, str]:
-    provider = (os.getenv("LLM_PROVIDER") or "gemini").strip().lower()
+    provider = (os.getenv("LLM_PROVIDER") or "openrouter").strip().lower()
     if provider not in _PROVIDER_DEFAULTS:
         raise RuntimeError(f"Unsupported LLM_PROVIDER={provider!r}; choose one of: {', '.join(_PROVIDER_DEFAULTS)}.")
     default_url, default_model = _PROVIDER_DEFAULTS[provider]
@@ -288,10 +294,11 @@ def _filter_chat_models(models: list[str], *, source: str) -> list[str]:
     return list(dict.fromkeys(eligible))
 
 
-def _configured_fallback_models(provider: str) -> list[str]:
-    configured = [item.strip() for item in os.getenv("LLM_FALLBACK_MODELS", "").split(",") if item.strip()]
-    defaults = list(_GEMINI_FALLBACK_MODELS) if provider == "gemini" else []
-    return _filter_chat_models(list(dict.fromkeys(configured + defaults)), source="configured fallback")
+def _configured_fallback_models() -> list[str]:
+    configured_value = os.getenv("LLM_FALLBACK_MODELS", "").strip()
+    configured = [item.strip() for item in configured_value.split(",") if item.strip()]
+    models = configured or list(_OPENROUTER_FALLBACK_MODELS)
+    return _filter_chat_models(models, source="configured fallback")
 
 
 def _discover_available_models(base_url: str, key: str) -> list[str]:
@@ -317,12 +324,23 @@ def _chat_completion_with_fallback(base_url: str, key: str, model: str,
                                    messages: list[dict[str, Any]], tools: list[dict[str, Any]],
                                    provider: str) -> tuple[dict[str, Any], str]:
     """Retry transient errors with bounded backoff, then advance through every fallback."""
-    models = _filter_chat_models([model, *_configured_fallback_models(provider)], source="requested/configured")
-    candidates = [(base_url, key, item, provider) for item in models]
+    candidates = [(base_url, key, model, provider)]
     openrouter_key = (os.getenv("OPENROUTER_API_KEY") or "").strip()
-    if openrouter_key and provider != "openrouter":
-        candidates.append((_OPENROUTER_BASE_URL, openrouter_key,
-                           (os.getenv("OPENROUTER_MODEL") or _OPENROUTER_DEFAULT_MODEL).strip(), "openrouter"))
+    if provider == "openrouter":
+        candidates.extend((base_url, key, item, "openrouter")
+                          for item in _configured_fallback_models())
+    elif openrouter_key:
+        router_model = (os.getenv("OPENROUTER_MODEL") or _OPENROUTER_DEFAULT_MODEL).strip()
+        candidates.extend(
+            (_OPENROUTER_BASE_URL, openrouter_key, item, "openrouter")
+            for item in [router_model, *_configured_fallback_models()]
+        )
+    gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip()
+    if gemini_key:
+        candidates.extend(
+            (_GEMINI_BASE_URL, gemini_key, item, "gemini")
+            for item in _GEMINI_FALLBACK_MODELS
+        )
     attempted: set[tuple[str, str]] = set()
     last_error: LLMProviderError | None = None
     for candidate_url, candidate_key, candidate_model, candidate_provider in candidates:
@@ -345,9 +363,7 @@ def _chat_completion_with_fallback(base_url: str, key: str, model: str,
                     backoff *= 2
                     retries += 1
                     continue
-                if error.status in {400, 404, 429, 503} or error.retryable:
-                    break
-                raise
+                break
     if last_error is not None:
         raise last_error
     raise RuntimeError("No LLM chat models were available to try.")
@@ -364,7 +380,7 @@ def _clean_message(message: dict[str, Any]) -> dict[str, Any]:
 def respond_with_llm(text: str, *, is_owner: bool, session_id: str | int | None = None) -> str:
     """Run one conversational turn, allowing the model to invoke safe tools."""
     base_url, key, configured_model = _provider_config()
-    provider = (os.getenv("LLM_PROVIDER") or "gemini").strip().lower()
+    provider = (os.getenv("LLM_PROVIDER") or "openrouter").strip().lower()
     session_key = str(session_id if session_id is not None else "default")
     tool_specs = _public_tools() + (_task_tools() if is_owner else [])
     with _HISTORY_LOCK:

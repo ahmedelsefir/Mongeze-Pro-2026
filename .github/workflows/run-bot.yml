@@ -55,6 +55,7 @@ jobs:
         run: python bot.py
         env:
           PYTHONUNBUFFERED: "1"
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
           OWNER_TELEGRAM_IDS: ${{ secrets.OWNER_TELEGRAM_IDS }}
 

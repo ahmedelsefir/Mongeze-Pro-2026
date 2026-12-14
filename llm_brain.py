@@ -20,6 +20,8 @@ from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from tools import (
     add_client,
+    list_repo_files,
+    read_repo_file,
     tool_approve_and_send_email_reply,
     tool_check_important_emails,
     tool_get_services,
@@ -31,6 +33,8 @@ logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """أنت «منجيز»، مساعد شخصي يتحدث العربية المصرية بوضوح وودّ، وتساعد في إدارة أعمال شركة رؤية الخير.
 افهم سياق المحادثة وأجب عن الرسائل العادية باستخدام النموذج. استخدم الأدوات المناسبة عند الحاجة.
+عندما يسأل المستخدم عن كود المشروع أو يطلب تشخيص خطأ فيه، استخدم list_repo_files وread_repo_file للاطلاع على الملفات ذات الصلة قبل الإجابة؛ لا تخمّن تفاصيل غير موجودة في الملفات.
+أدوات المستودع للقراءة فقط، واستخدمها عند الحاجة لملفات المشروع دون محاولة تعديل أي ملف.
 لأوامر مثل «أضف مهمة: ...» استخدم أداة add_task بعنوان مستخرج من طلب المستخدم، ولا تدّع حفظ المهمة قبل أن تؤكد الأداة نجاحها.
 عندما يسأل المالك عن رسائل البريد الإلكتروني الجديدة أو المهمة أو رسائل العملاء الجدد، استخدم أداة check_important_emails لعرض الملخصات والمسودات دون إرسال تلقائي.
 وعندما يوافق المالك صراحةً على إرسال رد لمعرّف رسالة محدد، استخدم أداة approve_and_send_email_reply ولا تدّع الإرسال قبل تأكيد الأداة.
@@ -139,6 +143,8 @@ def _task_tools() -> list[dict[str, Any]]:
 
 def _public_tools() -> list[dict[str, Any]]:
     return [
+        {"type": "function", "function": {"name": "list_repo_files", "description": "اعرض الملفات والمجلدات في مسار داخل مستودع مشروع Mongeze-Pro-2026. أداة قراءة فقط؛ استخدمها للعثور على الملفات عند سؤال المستخدم عن المشروع أو كوده.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "مسار نسبي داخل المستودع؛ اتركه فارغاً للجذر"}}, "additionalProperties": False}}},
+        {"type": "function", "function": {"name": "read_repo_file", "description": "اقرأ ملفاً نصياً من مستودع مشروع Mongeze-Pro-2026 للشرح أو تشخيص الأخطاء. أداة قراءة فقط وتختصر الملفات الطويلة.", "parameters": {"type": "object", "properties": {"file_path": {"type": "string", "minLength": 1, "description": "المسار النسبي للملف داخل المستودع"}}, "required": ["file_path"], "additionalProperties": False}}},
         {"type": "function", "function": {"name": "get_services", "description": "اعرض الخدمات المتاحة للعملاء.", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}},
         {"type": "function", "function": {"name": "create_order", "description": "سجل طلب خدمة بعد توفر اسم العميل والمنطقة والخدمة.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "minLength": 1}, "area": {"type": "string", "minLength": 1}, "service": {"type": "string", "minLength": 1}}, "required": ["name", "area", "service"], "additionalProperties": False}}},
     ]
@@ -191,6 +197,10 @@ def _execute_tool(name: str, args: dict[str, Any], is_owner: bool) -> str:
         return "هذه الأداة متاحة للمالك فقط."
     if name == "get_services":
         return tool_get_services()
+    if name == "list_repo_files":
+        return list_repo_files(str(args.get("path", "")))
+    if name == "read_repo_file":
+        return read_repo_file(str(args.get("file_path", "")))
     if name == "create_order":
         try:
             order = OrderPayload(

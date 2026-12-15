@@ -34,12 +34,36 @@ class EmailTriageTests(unittest.TestCase):
         self.assertEqual(result.status, "replied")
         send.assert_called_once_with(candidate, critical["reply"])
 
-    def test_noncritical_classification_never_sends_reply(self):
-        candidate = self.candidate(subject="Weekly newsletter")
+    def test_direct_human_email_is_important_even_if_model_marks_it_noncritical(self):
+        candidate = self.candidate(subject="A quick question")
+        with patch("email_triage._claim_message", return_value=True), patch("email_triage._update_message"), patch("email_triage.analyze_critical_email", return_value=None) as analyze, patch("email_triage.send_email_reply") as send:
+            result = process_candidate(candidate, own_address="owner@example.com", auto_reply=True)
+        self.assertEqual(result.status, "replied")
+        analyze.assert_called_once_with(candidate)
+        send.assert_called_once_with(candidate, result.draft)
+
+    def test_business_keyword_in_body_is_important(self):
+        candidate = self.candidate(subject="Hello", body="أحتاج عرض سعر من فضلك.")
         with patch("email_triage._claim_message", return_value=True), patch("email_triage._update_message"), patch("email_triage.analyze_critical_email", return_value=None), patch("email_triage.send_email_reply") as send:
             result = process_candidate(candidate, own_address="owner@example.com", auto_reply=True)
-        self.assertEqual(result.status, "not_critical")
+        self.assertEqual(result.status, "replied")
+        send.assert_called_once()
+
+    def test_notifications_sender_is_ignored_before_model(self):
+        candidate = self.candidate(sender="notifications@service.example")
+        with patch("email_triage._claim_message", return_value=True), patch("email_triage._update_message") as update, patch("email_triage.analyze_critical_email") as analyze, patch("email_triage.send_email_reply") as send:
+            result = process_candidate(candidate, own_address="owner@example.com", auto_reply=True)
+        self.assertEqual(result.status, "ignored")
+        update.assert_called_once_with(candidate.message_id, "ignored")
+        analyze.assert_not_called()
         send.assert_not_called()
+
+    def test_automated_newsletter_is_ignored_before_model(self):
+        candidate = self.candidate(subject="Weekly newsletter", list_headers=True)
+        with patch("email_triage._claim_message", return_value=True), patch("email_triage._update_message"), patch("email_triage.analyze_critical_email") as analyze:
+            result = process_candidate(candidate, own_address="owner@example.com", auto_reply=True)
+        self.assertEqual(result.status, "ignored")
+        analyze.assert_not_called()
 
     def test_sender_match_and_auto_generated_messages_are_ignored(self):
         self.assertTrue(should_ignore(self.candidate(), "customer@example.com"))

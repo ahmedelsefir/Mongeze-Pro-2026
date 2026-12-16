@@ -9,6 +9,36 @@ class LLMRetryAndToolTests(unittest.TestCase):
     def setUp(self):
         llm_brain._HISTORY.clear()
 
+    def test_safe_str_maps_none_to_empty_text(self):
+        self.assertEqual(llm_brain.safe_str(None), "")
+        self.assertEqual(llm_brain.safe_str(12), "12")
+
+    @patch("llm_brain.urllib.request.urlopen")
+    def test_chat_completion_sanitizes_text_and_null_content_before_request(self, urlopen):
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return b'{"choices":[{"message":{"content":"ok"}}]}'
+
+        urlopen.return_value = Response()
+        llm_brain._chat_completion(
+            "https://llm.example/v1",
+            "key",
+            "model",
+            [{"role": "user", "content": None, "parts": [{"text": 42}]}],
+            [{"type": "function", "function": {"name": "tool", "description": None}}],
+        )
+
+        payload = json.loads(urlopen.call_args.args[0].data)
+        self.assertEqual(payload["messages"][0]["content"], "")
+        self.assertEqual(payload["messages"][0]["parts"][0]["text"], "42")
+        self.assertEqual(payload["tools"][0]["function"]["description"], "")
+
     @patch.dict("os.environ", {"OPENROUTER_API_KEY": "router-key"}, clear=True)
     def test_openrouter_is_the_default_provider_and_model(self):
         self.assertEqual(

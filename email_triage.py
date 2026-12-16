@@ -19,7 +19,7 @@ from email.message import EmailMessage, Message
 from email.utils import parseaddr
 from typing import Any
 
-from llm_brain import LLMProviderError, _chat_completion
+from llm_brain import LLMProviderError, _chat_completion, safe_str
 
 logger = logging.getLogger(__name__)
 
@@ -68,7 +68,22 @@ class EmailOutcome:
 
 
 def _normalize_message_id(value: str) -> str:
-    return (value or "").strip().strip("<>").strip()
+    return safe_str(value).strip().strip("<>").strip()
+
+
+def _safe_candidate(candidate: EmailCandidate) -> EmailCandidate:
+    """توحيد النصوص المستخرجة قبل التحليل أو التخزين."""
+    return EmailCandidate(
+        message_id=safe_str(candidate.message_id),
+        sender=safe_str(candidate.sender),
+        sender_name=safe_str(candidate.sender_name),
+        subject=safe_str(candidate.subject),
+        body=safe_str(candidate.body),
+        in_reply_to=safe_str(candidate.in_reply_to),
+        list_headers=candidate.list_headers,
+        auto_submitted=candidate.auto_submitted,
+        promotions=candidate.promotions,
+    )
 
 
 def _email_config() -> tuple[str, str, str]:
@@ -117,18 +132,28 @@ def _state_request(method: str, *, query: dict[str, str] | None = None,
 
 def _claim_message(message_id: str, sender: str) -> bool:
     """Atomically reserve a Message-ID; a duplicate can never trigger a second reply."""
+    message_id, sender = safe_str(message_id), safe_str(sender)
     rows = _state_request(
         "POST", query={"on_conflict": "message_id", "select": "message_id"},
         body={"message_id": message_id, "sender": sender, "status": "processing"},
         prefer="resolution=ignore-duplicates,return=representation",
     )
-    return isinstance(rows, list) and bool(rows)
+    if isinstance(rows, list) and rows:
+        return True
+    # أعد محاولة الصفوف الفاشلة فقط، مع تحديث شرطي يمنع حجز الرسالة مرتين بالتوازي.
+    reclaimed = _state_request(
+        "PATCH",
+        query={"message_id": f"eq.{message_id}", "status": "eq.analysis_failed", "select": "message_id"},
+        body={"status": "processing", "sender": sender},
+        prefer="return=representation",
+    )
+    return isinstance(reclaimed, list) and bool(reclaimed)
 
 
 def _update_message(message_id: str, status: str, *, summary: str = "", draft: str = "") -> None:
     _state_request(
-        "PATCH", query={"message_id": f"eq.{message_id}"},
-        body={"status": status, "summary": summary, "draft": draft},
+        "PATCH", query={"message_id": f"eq.{safe_str(message_id)}"},
+        body={"status": safe_str(status), "summary": safe_str(summary), "draft": safe_str(draft)},
         prefer="return=minimal",
     )
 
@@ -149,6 +174,7 @@ def _claim_pending_reply(message_id: str) -> dict[str, Any] | None:
 
 
 def _decode_header(value: str | None) -> str:
+    value = safe_str(value)
     if not value:
         return ""
     from email.header import decode_header, make_header
@@ -187,15 +213,15 @@ def _message_body(message: Message) -> str:
 
 def _from_raw(raw: bytes, *, promotions: bool = False) -> EmailCandidate:
     parsed = email.message_from_bytes(raw, policy=email.policy.default)
-    sender_name, sender = parseaddr(str(parsed.get("From", "")))
-    message_id = _normalize_message_id(str(parsed.get("Message-ID", "")))
+    sender_name, sender = parseaddr(safe_str(parsed.get("From")))
+    message_id = _normalize_message_id(parsed.get("Message-ID"))
     return EmailCandidate(
         message_id=message_id,
-        sender=sender.strip().casefold(),
-        sender_name=_decode_header(sender_name).strip(),
-        subject=_decode_header(str(parsed.get("Subject", ""))).strip(),
-        body=_message_body(parsed),
-        in_reply_to=_normalize_message_id(str(parsed.get("In-Reply-To", ""))),
+        sender=safe_str(sender).strip().casefold(),
+        sender_name=safe_str(_decode_header(sender_name)).strip(),
+        subject=safe_str(_decode_header(parsed.get("Subject"))).strip(),
+        body=safe_str(_message_body(parsed)),
+        in_reply_to=_normalize_message_id(parsed.get("In-Reply-To")),
         list_headers=any(parsed.get(header) for header in ("List-Id", "List-Unsubscribe", "List-Subscribe"))
         or str(parsed.get("Precedence", "")).casefold() in {"bulk", "list", "junk"},
         auto_submitted=str(parsed.get("Auto-Submitted", "no")).casefold() not in {"", "no"},
@@ -361,6 +387,7 @@ def _build_model_candidates() -> list[tuple[str, str, str, str]]:
 
 def analyze_critical_email(candidate: EmailCandidate) -> dict[str, str] | None:
     """Generate an important-message summary and draft using configured LLM providers."""
+    candidate = _safe_candidate(candidate)
     candidates = _build_model_candidates()
     if not candidates:
         raise RuntimeError("Set LLM_API_KEY/LLM_MODEL, GEMINI_API_KEY, or OPENROUTER_API_KEY for email triage.")
@@ -398,6 +425,8 @@ def analyze_critical_email(candidate: EmailCandidate) -> dict[str, str] | None:
 
 
 def send_email_reply(candidate: EmailCandidate, reply_text: str) -> None:
+    candidate = _safe_candidate(candidate)
+    reply_text = safe_str(reply_text)
     address, _, _ = _email_config()
     username = (os.getenv("EMAIL_SMTP_USERNAME") or address).strip()
     password = (os.getenv("EMAIL_SMTP_PASSWORD") or os.getenv("EMAIL_PASSWORD") or os.getenv("EMAIL_IMAP_PASSWORD") or "").strip()
@@ -425,6 +454,8 @@ def send_email_reply(candidate: EmailCandidate, reply_text: str) -> None:
 
 
 def process_candidate(candidate: EmailCandidate, *, own_address: str, auto_reply: bool = False) -> EmailOutcome:
+    candidate = _safe_candidate(candidate)
+    own_address = safe_str(own_address)
     message_id = _normalize_message_id(candidate.message_id)
     if not message_id:
         return EmailOutcome("", "missing_id")
@@ -439,8 +470,10 @@ def process_candidate(candidate: EmailCandidate, *, own_address: str, auto_reply
     try:
         analysis = analyze_critical_email(candidate)
     except Exception:
+        # لا نخفي سبب الفشل: يُسجّل مع المعرّف وتبقى الرسالة قابلة لإعادة المحاولة.
+        logger.exception("Email analysis failed for message_id=%s; marking analysis_failed", message_id)
         _update_message(message_id, "analysis_failed")
-        raise
+        return EmailOutcome(message_id, "analysis_failed")
     if analysis is None:
         analysis = _fallback_analysis(candidate)
     if auto_reply:
@@ -460,7 +493,16 @@ def process_unread_emails(limit: int = MAX_UNREAD) -> list[EmailOutcome]:
     address, _, _ = _email_config()
     candidates = fetch_recent_unread(limit)
     auto_reply = os.getenv("EMAIL_AUTO_REPLY", "false").strip().casefold() in {"1", "true", "yes", "on"}
-    return [process_candidate(candidate, own_address=address, auto_reply=auto_reply) for candidate in candidates]
+    outcomes = []
+    for candidate in candidates:
+        candidate = _safe_candidate(candidate)
+        try:
+            outcomes.append(process_candidate(candidate, own_address=address, auto_reply=auto_reply))
+        except Exception:
+            # فشل رسالة واحدة لا يمنع فحص بقية البريد، ويظهر السبب كاملاً في السجل.
+            logger.exception("Email triage failed for message_id=%s", candidate.message_id or "<missing>")
+            outcomes.append(EmailOutcome(candidate.message_id, "failed"))
+    return outcomes
 
 
 def approve_and_send(message_id: str) -> bool:
@@ -470,13 +512,13 @@ def approve_and_send(message_id: str) -> bool:
     pending = _claim_pending_reply(normalized)
     if pending is None:
         return False
-    candidate = EmailCandidate(message_id=normalized, sender=str(pending["sender"]), sender_name="", subject="", body="", in_reply_to="")
+    candidate = EmailCandidate(message_id=normalized, sender=safe_str(pending.get("sender")), sender_name="", subject="", body="", in_reply_to="")
     try:
-        send_email_reply(candidate, str(pending["draft"]))
+        send_email_reply(candidate, safe_str(pending.get("draft")))
     except Exception:
-        _update_message(normalized, "pending", summary=str(pending.get("summary", "")), draft=str(pending.get("draft", "")))
+        _update_message(normalized, "pending", summary=safe_str(pending.get("summary")), draft=safe_str(pending.get("draft")))
         raise
-    _update_message(normalized, "replied", summary=str(pending.get("summary", "")), draft=str(pending.get("draft", "")))
+    _update_message(normalized, "replied", summary=safe_str(pending.get("summary")), draft=safe_str(pending.get("draft")))
     return True
 
 

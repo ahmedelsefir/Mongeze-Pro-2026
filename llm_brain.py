@@ -74,6 +74,30 @@ _RETRYABLE_STATUSES = {429, 503}
 _MAX_RETRIES = 2
 _INITIAL_BACKOFF_SECONDS = 2
 _THINK_TAG_PATTERN = re.compile(r"<think\b[^>]*>.*?</think\s*>", re.IGNORECASE | re.DOTALL)
+_LLM_TEXT_FIELDS = {"arguments", "content", "description", "model", "name", "role", "text", "tool_call_id", "type"}
+
+
+def safe_str(val: Any) -> str:
+    """حوّل القيمة إلى نص آمن، وأعد نصاً فارغاً للقيمة None."""
+    return "" if val is None else str(val)
+
+
+def _sanitize_llm_value(value: Any, *, field_name: str | None = None) -> Any:
+    """تنظيف الحقول النصية ومنع إرسال content بقيمة null إلى مزود النموذج."""
+    if value is None:
+        return "" if field_name in _LLM_TEXT_FIELDS else None
+    if isinstance(value, str):
+        return safe_str(value)
+    if isinstance(value, dict):
+        return {
+            key: _sanitize_llm_value(item, field_name=key if isinstance(key, str) else None)
+            for key, item in value.items()
+        }
+    if isinstance(value, (list, tuple)):
+        return [_sanitize_llm_value(item) for item in value]
+    if field_name in _LLM_TEXT_FIELDS:
+        return safe_str(value)
+    return value
 
 
 class OrderPayload(BaseModel):
@@ -258,7 +282,10 @@ def _execute_tool(name: str, args: dict[str, Any], is_owner: bool) -> str:
 
 def _chat_completion(base_url: str, key: str, model: str, messages: list[dict[str, Any]],
                      tools: list[dict[str, Any]]) -> dict[str, Any]:
-    payload = json.dumps({"model": model, "messages": messages, "tools": tools, "tool_choice": "auto", "temperature": 0.4}).encode("utf-8")
+    # طبّق التنظيف على كل الطلبات، بما فيها طلبات Gemini وOpenRouter المباشرة.
+    safe_messages = _sanitize_llm_value(messages)
+    safe_tools = _sanitize_llm_value(tools)
+    payload = json.dumps({"model": safe_str(model), "messages": safe_messages, "tools": safe_tools, "tool_choice": "auto", "temperature": 0.4}).encode("utf-8")
     request = urllib.request.Request(f"{base_url}/chat/completions", data=payload, headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"}, method="POST")
     try:
         with urllib.request.urlopen(request, timeout=60) as response:
@@ -370,7 +397,7 @@ def _chat_completion_with_fallback(base_url: str, key: str, model: str,
 
 
 def _clean_message(message: dict[str, Any]) -> dict[str, Any]:
-    cleaned = dict(message)
+    cleaned = _sanitize_llm_value(message)
     content = cleaned.get("content")
     if isinstance(content, str):
         cleaned["content"] = _THINK_TAG_PATTERN.sub("", content).strip()
@@ -386,15 +413,16 @@ def respond_with_llm(text: str, *, is_owner: bool, session_id: str | int | None 
     with _HISTORY_LOCK:
         history = list(_HISTORY.get(session_key, []))
     history = [_clean_message(message) for message in history[-_MAX_HISTORY_MESSAGES:]]
-    user_text = _THINK_TAG_PATTERN.sub("", text).strip()
+    user_text = _THINK_TAG_PATTERN.sub("", safe_str(text)).strip()
     messages = [{"role": "system", "content": SYSTEM_PROMPT + ("\nالمستخدم هو مالك الحساب." if is_owner else "\nالمستخدم عميل؛ لا تستخدم أو تكشف مهام المالك.")}, *history, {"role": "user", "content": user_text}]
     active_model = configured_model
     for _ in range(_MAX_TOOL_ROUNDS):
         answer, active_model = _chat_completion_with_fallback(base_url, key, active_model, messages, tool_specs, provider)
+        answer = _sanitize_llm_value(answer)
         calls = answer.get("tool_calls") or []
         if not calls:
-            content = answer.get("content")
-            if not isinstance(content, str) or not content.strip():
+            content = safe_str(answer.get("content"))
+            if not content.strip():
                 raise RuntimeError(f"LLM model {active_model!r} returned an empty response.")
             content = _THINK_TAG_PATTERN.sub("", content).strip()
             with _HISTORY_LOCK:
@@ -414,5 +442,5 @@ def respond_with_llm(text: str, *, is_owner: bool, session_id: str | int | None 
             except Exception as error:
                 logger.exception("Mongez tool %s failed (provider=%s, model=%s)", name, provider, active_model)
                 result = f"تعذر تنفيذ الأداة {name!r} ولم يتم تأكيد العملية. السبب: {type(error).__name__}: {error}. أبلغ المستخدم بالفشل بوضوح."
-            messages.append({"role": "tool", "tool_call_id": call.get("id", ""), "content": result})
+            messages.append({"role": "tool", "tool_call_id": safe_str(call.get("id")), "content": safe_str(result)})
     raise RuntimeError(f"LLM model {active_model!r} exceeded {_MAX_TOOL_ROUNDS} tool-call rounds.")

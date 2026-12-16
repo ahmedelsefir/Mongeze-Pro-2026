@@ -1,7 +1,7 @@
 import unittest
 from unittest.mock import patch
 
-from email_triage import EmailCandidate, process_candidate, should_ignore
+from email_triage import EmailCandidate, _claim_message, process_candidate, process_unread_emails, should_ignore
 
 
 class EmailTriageTests(unittest.TestCase):
@@ -76,6 +76,29 @@ class EmailTriageTests(unittest.TestCase):
         self.assertEqual(result.status, "duplicate")
         analyze.assert_not_called()
         send.assert_not_called()
+
+    def test_analysis_failed_message_can_be_claimed_again(self):
+        with patch("email_triage._state_request", side_effect=[[], [{"message_id": "client-1@example.com"}]]) as request:
+            self.assertTrue(_claim_message("client-1@example.com", "customer@example.com"))
+        self.assertEqual(request.call_count, 2)
+        self.assertEqual(request.call_args_list[1].kwargs["query"]["status"], "eq.analysis_failed")
+
+    def test_analysis_failure_is_logged_and_does_not_stop_later_messages(self):
+        first, second = self.candidate(message_id="first@example.com"), self.candidate(message_id="second@example.com")
+        with (
+            patch("email_triage._email_config", return_value=("owner@example.com", "owner", "password")),
+            patch("email_triage.fetch_recent_unread", return_value=[first, second]),
+            patch("email_triage._claim_message", return_value=True),
+            patch("email_triage._update_message") as update,
+            patch("email_triage.analyze_critical_email", side_effect=[RuntimeError("provider unavailable"), None]),
+            self.assertLogs("email_triage", level="ERROR") as logs,
+        ):
+            outcomes = process_unread_emails()
+
+        self.assertEqual([outcome.status for outcome in outcomes], ["analysis_failed", "pending"])
+        self.assertIn("provider unavailable", "\n".join(logs.output))
+        update.assert_any_call("first@example.com", "analysis_failed")
+        update.assert_any_call("second@example.com", "pending", summary=second.subject + ": " + second.body, draft="Thank you for contacting Roaya Alkhair. We have received your message and will review the details and follow up shortly.")
 
 
 if __name__ == "__main__":

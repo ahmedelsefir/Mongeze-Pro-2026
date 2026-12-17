@@ -1,5 +1,6 @@
 import unittest
 import json
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import llm_brain
@@ -210,6 +211,49 @@ class EmailTriageTests(unittest.TestCase):
         self.assertEqual(len(filtered), 1)
         self.assertEqual(no_matches, [])
 
+    def test_recent_search_skips_individually_broken_candidates(self):
+        valid = self.candidate()
+        missing_fields = SimpleNamespace(message_id="broken@example.com", sender="customer@example.com")
+        with (
+            patch("email_triage._fetch_recent_messages", return_value=[missing_fields, valid]),
+            self.assertLogs("email_triage", level="ERROR") as logs,
+        ):
+            matches = fetch_recent_messages(sender="CUSTOMER")
+
+        self.assertEqual(matches, [valid])
+        self.assertIn("skipping it", "\n".join(logs.output))
+
+    def test_recent_fetch_skips_a_message_that_cannot_be_parsed(self):
+        class FakeImap:
+            def login(self, *_args):
+                pass
+
+            def select(self, _mailbox, readonly=False):
+                return "OK", []
+
+            def uid(self, command, *args):
+                if command == "search":
+                    return "OK", [b"1 2"]
+                if args[-1] == "(RFC822)":
+                    return "OK", [(b"message", b"raw")]
+                return "OK", []
+
+            def logout(self):
+                pass
+
+        client = FakeImap()
+        good = self.candidate(message_id="good@example.com")
+        with (
+            patch("email_triage._email_config", return_value=("owner@example.com", "owner", "password")),
+            patch("email_triage.imaplib.IMAP4_SSL", return_value=client),
+            patch("email_triage._from_raw", side_effect=[ValueError("broken message"), good]),
+            self.assertLogs("email_triage", level="ERROR") as logs,
+        ):
+            results = _fetch_recent_messages(limit=5, since_days=30, unread_only=False)
+
+        self.assertEqual(results, [good])
+        self.assertIn("broken message", "\n".join(logs.output))
+
     def test_recent_check_returns_saved_pending_draft_without_reanalyzing(self):
         candidate = self.candidate()
         with (
@@ -262,6 +306,17 @@ class EmailTriageTests(unittest.TestCase):
         self.assertIn("متاحة للمالك فقط", denied)
         self.assertEqual(allowed, "draft found")
         search.assert_called_once_with("client@example.com", "Quote", 7)
+
+    def test_recent_search_tool_reports_found_and_not_found_results(self):
+        from tools import tool_search_recent_emails
+
+        with patch("email_triage.process_recent_emails", return_value=[EmailOutcome("mail-1", "replied")]):
+            found = tool_search_recent_emails(sender="customer@example.com")
+        with patch("email_triage.process_recent_emails", return_value=[]):
+            missing = tool_search_recent_emails(sender="missing@example.com")
+
+        self.assertIn("عثرت على 1 رسالة", found)
+        self.assertIn("لم أعثر على رسائل", missing)
 
     def test_analysis_failure_is_logged_and_does_not_stop_later_messages(self):
         first, second = self.candidate(message_id="first@example.com"), self.candidate(message_id="second@example.com")

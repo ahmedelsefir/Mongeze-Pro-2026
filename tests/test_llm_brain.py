@@ -43,8 +43,23 @@ class LLMRetryAndToolTests(unittest.TestCase):
     def test_openrouter_is_the_default_provider_and_model(self):
         self.assertEqual(
             llm_brain._provider_config(),
-            ("https://openrouter.ai/api/v1", "router-key", "openrouter/free"),
+            ("https://openrouter.ai/api/v1", "router-key", "openai/gpt-4o-mini"),
         )
+
+    @patch.dict("os.environ", {"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "gemini-key"}, clear=True)
+    def test_gemini_uses_flash_lite_as_its_default_model(self):
+        self.assertEqual(
+            llm_brain._provider_config(),
+            ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-key", "gemini-3.5-flash-lite"),
+        )
+
+    @patch.dict("os.environ", {}, clear=True)
+    def test_default_fallbacks_start_with_gemini_and_avoid_free_models(self):
+        models = llm_brain._configured_fallback_models()
+        self.assertEqual(models[0], "gemini-3.5-flash-lite")
+        self.assertFalse(any(":free" in model for model in models))
+        self.assertEqual(llm_brain._GEMINI_FALLBACK_MODELS[0], "gemini-3.5-flash-lite")
+        self.assertFalse(any(":free" in model for model in llm_brain._GEMINI_FALLBACK_MODELS))
 
     @patch.dict("os.environ", {"LLM_FALLBACK_MODELS": "custom/one:free, custom/two:free"}, clear=True)
     def test_fallback_models_can_be_configured(self):
@@ -91,8 +106,12 @@ class LLMRetryAndToolTests(unittest.TestCase):
 
         self.assertEqual(reply, "الخدمات متاحة.")
         self.assertEqual(chat.call_count, 3)
-        self.assertEqual(chat.call_args_list[0].args[2], "openrouter/free")
-        self.assertEqual(chat.call_args_list[1].args[2], "meta/muse-ember-1.1:free")
+        self.assertEqual(chat.call_args_list[0].args[2], "openai/gpt-4o-mini")
+        self.assertEqual(chat.call_args_list[1].args[:3], (
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "gemini-key",
+            "gemini-3.5-flash-lite",
+        ))
         self.assertEqual(chat.call_args_list[0].args[4], chat.call_args_list[1].args[4])
         execute_tool.assert_called_once_with("get_services", {}, False)
 
@@ -100,25 +119,25 @@ class LLMRetryAndToolTests(unittest.TestCase):
     @patch("llm_brain._chat_completion")
     def test_all_openrouter_models_fail_then_uses_direct_gemini(self, chat):
         chat.side_effect = [
-            *[llm_brain.LLMProviderError("unavailable", retryable=False, status=404) for _ in range(4)],
+            llm_brain.LLMProviderError("unavailable", retryable=False, status=404),
             {"content": "Gemini response"},
         ]
 
         answer, model = llm_brain._chat_completion_with_fallback(
             "https://openrouter.ai/api/v1",
             "router-key",
-            "openrouter/free",
+            "openai/gpt-4o-mini",
             [{"role": "user", "content": "hello"}],
             [],
             "openrouter",
         )
 
         self.assertEqual(answer["content"], "Gemini response")
-        self.assertEqual(model, "gemini-2.5-flash")
+        self.assertEqual(model, "gemini-3.5-flash-lite")
         self.assertEqual(chat.call_args_list[-1].args[:3], (
             "https://generativelanguage.googleapis.com/v1beta/openai",
             "gemini-key",
-            "gemini-2.5-flash",
+            "gemini-3.5-flash-lite",
         ))
 
     def test_thinking_tags_are_removed_from_history(self):

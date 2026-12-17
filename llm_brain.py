@@ -54,17 +54,16 @@ _OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 _PROVIDER_DEFAULTS = {
     "openai": ("https://api.openai.com/v1", "gpt-4o-mini"),
     "groq": ("https://api.groq.com/openai/v1", "llama-3.3-70b-versatile"),
-    "gemini": (_GEMINI_BASE_URL, "gemini-2.5-flash"),
-    "openrouter": (_OPENROUTER_BASE_URL, "openrouter/free"),
+    "gemini": (_GEMINI_BASE_URL, "gemini-3.5-flash-lite"),
+    "openrouter": (_OPENROUTER_BASE_URL, "openai/gpt-4o-mini"),
 }
 _OPENROUTER_FALLBACK_MODELS = (
-    "openrouter/free",
-    "meta/muse-ember-1.1:free",
-    "nvidia/nemotron-3.5-lightning:free",
-    "google/gemma-4-31b-it:free",
+    "google/gemini-2.0-flash-001",
+    "meta-llama/llama-3.3-70b-instruct",
 )
-_GEMINI_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-3.5-flash-lite")
-_OPENROUTER_DEFAULT_MODEL = "openrouter/free"
+_GEMINI_FALLBACK_MODELS = ("gemini-3.5-flash-lite",)
+_DEFAULT_FALLBACK_MODELS = (*_GEMINI_FALLBACK_MODELS, *_OPENROUTER_FALLBACK_MODELS)
+_OPENROUTER_DEFAULT_MODEL = "openai/gpt-4o-mini"
 _UNSUPPORTED_CHAT_MODEL_TERMS = ("tts", "audio", "native-audio", "embedding", "imagen", "veo", "live")
 _TASK_STATUSES = {"open", "in_progress", "completed", "cancelled"}
 _HISTORY: dict[str, list[dict[str, Any]]] = {}
@@ -334,7 +333,7 @@ def _filter_chat_models(models: list[str], *, source: str) -> list[str]:
 def _configured_fallback_models() -> list[str]:
     configured_value = os.getenv("LLM_FALLBACK_MODELS", "").strip()
     configured = [item.strip() for item in configured_value.split(",") if item.strip()]
-    models = configured or list(_OPENROUTER_FALLBACK_MODELS)
+    models = configured or list(_DEFAULT_FALLBACK_MODELS)
     return _filter_chat_models(models, source="configured fallback")
 
 
@@ -363,20 +362,27 @@ def _chat_completion_with_fallback(base_url: str, key: str, model: str,
     """Retry transient errors with bounded backoff, then advance through every fallback."""
     candidates = [(base_url, key, model, provider)]
     openrouter_key = (os.getenv("OPENROUTER_API_KEY") or "").strip()
-    if provider == "openrouter":
-        candidates.extend((base_url, key, item, "openrouter")
-                          for item in _configured_fallback_models())
-    elif openrouter_key:
-        router_model = (os.getenv("OPENROUTER_MODEL") or _OPENROUTER_DEFAULT_MODEL).strip()
-        candidates.extend(
-            (_OPENROUTER_BASE_URL, openrouter_key, item, "openrouter")
-            for item in [router_model, *_configured_fallback_models()]
-        )
     gemini_key = (os.getenv("GEMINI_API_KEY") or "").strip()
     if gemini_key:
         candidates.extend(
             (_GEMINI_BASE_URL, gemini_key, item, "gemini")
             for item in _GEMINI_FALLBACK_MODELS
+        )
+    if provider == "openrouter":
+        candidates.extend(
+            (base_url, key, item, "openrouter")
+            for item in _configured_fallback_models()
+            if item not in _GEMINI_FALLBACK_MODELS
+        )
+    elif openrouter_key:
+        router_model = (os.getenv("OPENROUTER_MODEL") or _OPENROUTER_DEFAULT_MODEL).strip()
+        router_fallbacks = [
+            item for item in _configured_fallback_models()
+            if item not in _GEMINI_FALLBACK_MODELS
+        ]
+        candidates.extend(
+            (_OPENROUTER_BASE_URL, openrouter_key, item, "openrouter")
+            for item in [router_model, *router_fallbacks]
         )
     attempted: set[tuple[str, str]] = set()
     last_error: LLMProviderError | None = None

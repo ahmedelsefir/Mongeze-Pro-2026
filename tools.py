@@ -475,10 +475,10 @@ def tool_search_recent_emails(sender: str = "", subject: str = "", days: int = 3
         from email_triage import format_outcomes, process_recent_emails
 
         outcomes = process_recent_emails(sender=sender, subject=subject, since_days=days)
+        criteria = ", ".join(item for item in (str(sender or "").strip(), str(subject or "").strip()) if item) or "كل الرسائل"
         if not outcomes:
-            criteria = ", ".join(item for item in (sender.strip(), subject.strip()) if item) or "كل الرسائل"
-            return f"لم أجد رسائل حديثة تطابق {criteria} خلال آخر {min(max(int(days), 1), 365)} يوماً."
-        return format_outcomes(outcomes, include_replied=True)
+            return f"لم أعثر على رسائل حديثة تطابق {criteria} خلال آخر {min(max(int(days), 1), 365)} يوماً."
+        return f"عثرت على {len(outcomes)} رسالة تطابق البحث:\n\n" + format_outcomes(outcomes, include_replied=True)
     except Exception as error:
         return f"❌ تعذر البحث في البريد حالياً ({type(error).__name__}: {error})."
 

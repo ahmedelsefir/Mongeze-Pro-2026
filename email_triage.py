@@ -26,8 +26,8 @@ logger = logging.getLogger(__name__)
 GEMINI_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/openai"
 OPENROUTER_BASE_URL = "https://openrouter.ai/api/v1"
 DEFAULT_OPENROUTER_MODELS = (
-    "openrouter/free",
-    "google/gemma-4-31b-it:free",
+    "google/gemini-2.0-flash-001",
+    "meta-llama/llama-3.3-70b-instruct",
 )
 VALID_CATEGORIES = {"direct_client", "business_inquiry", "invoice_payment", "urgent_human"}
 BUSINESS_KEYWORDS = (
@@ -294,16 +294,20 @@ def _fetch_recent_messages(*, limit: int, since_days: int, unread_only: bool) ->
         uids = sorted(result[0].split(), key=lambda item: int(item), reverse=True)[:cap]
         candidates: list[EmailCandidate] = []
         for uid in uids:
-            status, fetched = client.uid("fetch", uid, "(RFC822)")
-            if status != "OK":
-                continue
-            raw = next((item[1] for item in fetched if isinstance(item, tuple) and isinstance(item[1], bytes)), None)
-            if raw is not None:
-                candidates.append(_from_raw(
-                    raw,
-                    promotions=_is_gmail_promotions(client, uid),
-                    is_unread=uid in unread_uids,
-                ))
+            try:
+                status, fetched = client.uid("fetch", uid, "(RFC822)")
+                if status != "OK":
+                    logger.warning("Could not fetch email message uid=%s; status=%s", uid, status)
+                    continue
+                raw = next((item[1] for item in fetched if isinstance(item, tuple) and isinstance(item[1], bytes)), None)
+                if raw is not None:
+                    candidates.append(_from_raw(
+                        raw,
+                        promotions=_is_gmail_promotions(client, uid),
+                        is_unread=uid in unread_uids,
+                    ))
+            except Exception:
+                logger.exception("Could not parse email message uid=%s; skipping it", uid)
         return candidates
     finally:
         try:
@@ -320,13 +324,18 @@ def fetch_recent_messages(*, sender: str = "", subject: str = "", since_days: in
                           limit: int = MAX_RECENT) -> list[EmailCandidate]:
     """Fetch recent mail regardless of read status, then filter sender/subject safely."""
     candidates = _fetch_recent_messages(limit=limit, since_days=since_days, unread_only=False)
-    sender_filter, subject_filter = sender.strip().casefold(), subject.strip().casefold()
-    return [
-        candidate for candidate in candidates
-        if (not sender_filter or sender_filter in candidate.sender.casefold()
-            or sender_filter in candidate.sender_name.casefold())
-        and (not subject_filter or subject_filter in candidate.subject.casefold())
-    ]
+    sender_filter, subject_filter = safe_str(sender).strip().casefold(), safe_str(subject).strip().casefold()
+    matches = []
+    for candidate in candidates:
+        try:
+            candidate = _safe_candidate(candidate)
+            if ((not sender_filter or sender_filter in candidate.sender.casefold()
+                 or sender_filter in candidate.sender_name.casefold())
+                    and (not subject_filter or subject_filter in candidate.subject.casefold())):
+                matches.append(candidate)
+        except Exception:
+            logger.exception("Could not inspect a recent email during search; skipping it")
+    return matches
 
 
 def should_ignore(candidate: EmailCandidate, own_address: str) -> bool:
@@ -408,8 +417,6 @@ def _build_model_candidates() -> list[tuple[str, str, str, str]]:
         clean_model = model.strip()
         if not clean_url or not clean_key or not clean_model:
             return
-        if clean_model == "google/gemini-2.5-flash" and "openrouter.ai" in clean_url.casefold():
-            return
         pair = (clean_url, clean_model)
         if pair not in seen:
             seen.add(pair)
@@ -426,7 +433,7 @@ def _build_model_candidates() -> list[tuple[str, str, str, str]]:
 
     gemini_key = (os.getenv("GEMINI_API_KEY") or (llm_api_key if llm_provider == "gemini" else "") or "").strip()
     if gemini_key:
-        gemini_model = (os.getenv("EMAIL_GEMINI_MODEL") or "gemini-2.5-flash").strip()
+        gemini_model = (os.getenv("EMAIL_GEMINI_MODEL") or "gemini-3.5-flash-lite").strip()
         add_candidate(GEMINI_BASE_URL, gemini_key, gemini_model, f"Gemini({gemini_model})")
 
     router_key = (os.getenv("OPENROUTER_API_KEY") or (llm_api_key if "openrouter.ai" in llm_base_url.casefold() or llm_provider == "openrouter" else "") or "").strip()
@@ -580,8 +587,8 @@ def process_unread_emails(limit: int = MAX_UNREAD) -> list[EmailOutcome]:
     auto_reply = os.getenv("EMAIL_AUTO_REPLY", "false").strip().casefold() in {"1", "true", "yes", "on"}
     outcomes = []
     for candidate in candidates:
-        candidate = _safe_candidate(candidate)
         try:
+            candidate = _safe_candidate(candidate)
             outcomes.append(process_candidate(
                 candidate,
                 own_address=address,
@@ -602,9 +609,10 @@ def process_recent_emails(*, sender: str = "", subject: str = "", since_days: in
     auto_reply = os.getenv("EMAIL_AUTO_REPLY", "false").strip().casefold() in {"1", "true", "yes", "on"}
     outcomes: list[EmailOutcome] = []
     for candidate in candidates:
-        candidate = _safe_candidate(candidate)
-        message_id = _normalize_message_id(candidate.message_id)
+        message_id = ""
         try:
+            candidate = _safe_candidate(candidate)
+            message_id = _normalize_message_id(candidate.message_id)
             if message_id:
                 state = _get_message_state(message_id)
                 if state:

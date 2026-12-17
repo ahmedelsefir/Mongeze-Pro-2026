@@ -460,16 +460,27 @@ def tool_search_memory(query: str) -> str:
 
 
 def tool_check_important_emails() -> str:
-    """Check recent unread email safely and return important summaries and reply drafts."""
-    if os.getenv("EMAIL_AUTO_REPLY", "false").strip().casefold() in {"1", "true", "yes", "on"}:
-        return "⛔ أوقفت فحص البريد لأن الرد التلقائي مفعّل. عطّله أولاً لضمان عرض المسودات دون إرسالها."
-
+    """Check recent read and unread email and show important messages not yet replied to."""
     try:
-        from email_triage import format_outcomes, process_unread_emails
+        from email_triage import format_outcomes, process_recent_emails
 
-        return format_outcomes(process_unread_emails())
+        return format_outcomes(process_recent_emails())
     except Exception as error:
-        return f"❌ تعذر فحص البريد حالياً ({type(error).__name__})."
+        return f"❌ تعذر فحص البريد حالياً ({type(error).__name__}: {error})."
+
+
+def tool_search_recent_emails(sender: str = "", subject: str = "", days: int = 30) -> str:
+    """Search recent read or unread mail by sender/subject and prepare a reply draft."""
+    try:
+        from email_triage import format_outcomes, process_recent_emails
+
+        outcomes = process_recent_emails(sender=sender, subject=subject, since_days=days)
+        if not outcomes:
+            criteria = ", ".join(item for item in (sender.strip(), subject.strip()) if item) or "كل الرسائل"
+            return f"لم أجد رسائل حديثة تطابق {criteria} خلال آخر {min(max(int(days), 1), 365)} يوماً."
+        return format_outcomes(outcomes, include_replied=True)
+    except Exception as error:
+        return f"❌ تعذر البحث في البريد حالياً ({type(error).__name__}: {error})."
 
 
 def tool_approve_and_send_email_reply(message_id: str) -> str:

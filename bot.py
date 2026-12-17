@@ -15,7 +15,7 @@ from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandler, filters
 
 from agent import MongezAgent, is_owner
-from email_triage import approve_and_send, format_outcomes, process_unread_emails
+from email_triage import approve_and_send, format_outcomes, process_recent_emails
 from tools import tool_remember
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -139,7 +139,7 @@ async def handle_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await message.reply_text("الأمر ده متاح للمالك بس.")
         return
     try:
-        outcomes = await asyncio.to_thread(process_unread_emails, 5)
+        outcomes = await asyncio.to_thread(process_recent_emails)
         await message.reply_text(format_outcomes(outcomes))
     except Exception as error:
         logger.exception("Failed to triage email for Telegram update %s", update.update_id)

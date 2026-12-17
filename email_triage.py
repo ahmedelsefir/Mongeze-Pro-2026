@@ -14,9 +14,9 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from email.message import EmailMessage, Message
-from email.utils import parseaddr
+from email.utils import parsedate_to_datetime, parseaddr
 from typing import Any
 
 from llm_brain import LLMProviderError, _chat_completion, safe_str
@@ -43,6 +43,7 @@ BUSINESS_KEYWORDS = (
     "important",
 )
 MAX_UNREAD = 5
+MAX_RECENT = 50
 MAX_BODY_CHARS = 8_000
 
 
@@ -57,6 +58,8 @@ class EmailCandidate:
     list_headers: bool = False
     auto_submitted: bool = False
     promotions: bool = False
+    received_at: str = ""
+    is_unread: bool = False
 
 
 @dataclass(frozen=True)
@@ -83,6 +86,8 @@ def _safe_candidate(candidate: EmailCandidate) -> EmailCandidate:
         list_headers=candidate.list_headers,
         auto_submitted=candidate.auto_submitted,
         promotions=candidate.promotions,
+        received_at=safe_str(candidate.received_at),
+        is_unread=candidate.is_unread,
     )
 
 
@@ -150,12 +155,26 @@ def _claim_message(message_id: str, sender: str) -> bool:
     return isinstance(reclaimed, list) and bool(reclaimed)
 
 
-def _update_message(message_id: str, status: str, *, summary: str = "", draft: str = "") -> None:
+def _update_message(message_id: str, status: str, *, summary: str = "", draft: str = "",
+                    replied_at: str = "") -> None:
+    body = {"status": safe_str(status), "summary": safe_str(summary), "draft": safe_str(draft)}
+    if replied_at:
+        body["replied_at"] = safe_str(replied_at)
     _state_request(
         "PATCH", query={"message_id": f"eq.{safe_str(message_id)}"},
-        body={"status": safe_str(status), "summary": safe_str(summary), "draft": safe_str(draft)},
+        body=body,
         prefer="return=minimal",
     )
+
+
+def _get_message_state(message_id: str) -> dict[str, Any] | None:
+    rows = _state_request(
+        "GET", query={
+            "message_id": f"eq.{_normalize_message_id(message_id)}",
+            "select": "message_id,sender,status,summary,draft,replied_at",
+        },
+    )
+    return rows[0] if isinstance(rows, list) and rows else None
 
 
 def _load_pending(message_id: str) -> dict[str, Any] | None:
@@ -211,10 +230,14 @@ def _message_body(message: Message) -> str:
     return re.sub(r"\s+", " ", " ".join(text_parts)).strip()[:MAX_BODY_CHARS]
 
 
-def _from_raw(raw: bytes, *, promotions: bool = False) -> EmailCandidate:
+def _from_raw(raw: bytes, *, promotions: bool = False, is_unread: bool = False) -> EmailCandidate:
     parsed = email.message_from_bytes(raw, policy=email.policy.default)
     sender_name, sender = parseaddr(safe_str(parsed.get("From")))
     message_id = _normalize_message_id(parsed.get("Message-ID"))
+    try:
+        received_at = parsedate_to_datetime(safe_str(parsed.get("Date"))).isoformat()
+    except (TypeError, ValueError, OverflowError):
+        received_at = ""
     return EmailCandidate(
         message_id=message_id,
         sender=safe_str(sender).strip().casefold(),
@@ -226,6 +249,8 @@ def _from_raw(raw: bytes, *, promotions: bool = False) -> EmailCandidate:
         or str(parsed.get("Precedence", "")).casefold() in {"bulk", "list", "junk"},
         auto_submitted=str(parsed.get("Auto-Submitted", "no")).casefold() not in {"", "no"},
         promotions=promotions,
+        received_at=received_at,
+        is_unread=is_unread,
     )
 
 
@@ -241,12 +266,15 @@ def _is_gmail_promotions(imap: imaplib.IMAP4_SSL, uid: bytes) -> bool:
         return False
 
 
-def fetch_recent_unread(limit: int = MAX_UNREAD) -> list[EmailCandidate]:
+def _fetch_recent_messages(*, limit: int, since_days: int, unread_only: bool) -> list[EmailCandidate]:
     address, username, password = _email_config()
+    del address
     host = os.getenv("EMAIL_IMAP_HOST", "imap.gmail.com").strip()
     port = int(os.getenv("EMAIL_IMAP_PORT", "993"))
-    cap = min(max(int(limit), 1), MAX_UNREAD)
-    since = (date.today() - timedelta(days=30)).strftime("%d-%b-%Y")
+    maximum = MAX_UNREAD if unread_only else MAX_RECENT
+    cap = min(max(int(limit), 1), maximum)
+    days = min(max(int(since_days), 1), 365)
+    since = (date.today() - timedelta(days=days)).strftime("%d-%b-%Y")
     client = imaplib.IMAP4_SSL(host, port, timeout=30)
     try:
         client.login(username, password)
@@ -254,7 +282,13 @@ def fetch_recent_unread(limit: int = MAX_UNREAD) -> list[EmailCandidate]:
         status, _ = client.select(mailbox, readonly=True)
         if status != "OK":
             raise RuntimeError("Could not select the configured email inbox.")
-        status, result = client.uid("search", None, "UNSEEN", "SINCE", since)
+        if unread_only:
+            status, result = client.uid("search", None, "UNSEEN", "SINCE", since)
+            unread_uids = set(result[0].split()) if status == "OK" and result else set()
+        else:
+            status, unread_result = client.uid("search", None, "UNSEEN", "SINCE", since)
+            unread_uids = set(unread_result[0].split()) if status == "OK" and unread_result else set()
+            status, result = client.uid("search", None, "SINCE", since)
         if status != "OK" or not result:
             return []
         uids = sorted(result[0].split(), key=lambda item: int(item), reverse=True)[:cap]
@@ -265,13 +299,34 @@ def fetch_recent_unread(limit: int = MAX_UNREAD) -> list[EmailCandidate]:
                 continue
             raw = next((item[1] for item in fetched if isinstance(item, tuple) and isinstance(item[1], bytes)), None)
             if raw is not None:
-                candidates.append(_from_raw(raw, promotions=_is_gmail_promotions(client, uid)))
+                candidates.append(_from_raw(
+                    raw,
+                    promotions=_is_gmail_promotions(client, uid),
+                    is_unread=uid in unread_uids,
+                ))
         return candidates
     finally:
         try:
             client.logout()
         except (imaplib.IMAP4.error, OSError):
             pass
+
+
+def fetch_recent_unread(limit: int = MAX_UNREAD) -> list[EmailCandidate]:
+    return _fetch_recent_messages(limit=limit, since_days=30, unread_only=True)
+
+
+def fetch_recent_messages(*, sender: str = "", subject: str = "", since_days: int = 30,
+                          limit: int = MAX_RECENT) -> list[EmailCandidate]:
+    """Fetch recent mail regardless of read status, then filter sender/subject safely."""
+    candidates = _fetch_recent_messages(limit=limit, since_days=since_days, unread_only=False)
+    sender_filter, subject_filter = sender.strip().casefold(), subject.strip().casefold()
+    return [
+        candidate for candidate in candidates
+        if (not sender_filter or sender_filter in candidate.sender.casefold()
+            or sender_filter in candidate.sender_name.casefold())
+        and (not subject_filter or subject_filter in candidate.subject.casefold())
+    ]
 
 
 def should_ignore(candidate: EmailCandidate, own_address: str) -> bool:
@@ -427,30 +482,60 @@ def analyze_critical_email(candidate: EmailCandidate) -> dict[str, str] | None:
 def send_email_reply(candidate: EmailCandidate, reply_text: str) -> None:
     candidate = _safe_candidate(candidate)
     reply_text = safe_str(reply_text)
+    subject = f"Re: {candidate.subject}" if candidate.subject and not candidate.subject.casefold().startswith("re:") else candidate.subject or "Re:"
+    relay_url = (os.getenv("EMAIL_RELAY_URL") or "").strip()
+    if relay_url:
+        request = urllib.request.Request(
+            relay_url,
+            data=json.dumps(
+                {"to": candidate.sender, "subject": subject, "body": reply_text},
+                ensure_ascii=False,
+            ).encode("utf-8"),
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                result = json.loads(response.read().decode("utf-8"))
+            if not isinstance(result, dict) or result.get("ok") is not True:
+                raise RuntimeError("Email relay returned a response without {\"ok\": true}.")
+        except Exception as error:
+            logger.exception("Email relay send failed for message_id=%s", candidate.message_id or "<missing>")
+            raise RuntimeError(f"Email relay send failed: {type(error).__name__}: {error}") from error
+        return
+
     address, _, _ = _email_config()
     username = (os.getenv("EMAIL_SMTP_USERNAME") or address).strip()
     password = (os.getenv("EMAIL_SMTP_PASSWORD") or os.getenv("EMAIL_PASSWORD") or os.getenv("EMAIL_IMAP_PASSWORD") or "").strip()
     if not password:
-        raise RuntimeError("Configure EMAIL_SMTP_PASSWORD or EMAIL_PASSWORD to send email.")
+        raise RuntimeError("Configure EMAIL_RELAY_URL or EMAIL_SMTP_PASSWORD/EMAIL_PASSWORD to send email.")
     host, port = os.getenv("EMAIL_SMTP_HOST", "smtp.gmail.com").strip(), int(os.getenv("EMAIL_SMTP_PORT", "587"))
     message = EmailMessage()
-    message["From"], message["To"] = address, candidate.sender
-    message["Subject"] = f"Re: {candidate.subject}" if candidate.subject and not candidate.subject.casefold().startswith("re:") else candidate.subject or "Re:"
+    message["From"], message["To"], message["Subject"] = address, candidate.sender, subject
     if candidate.message_id:
         message["In-Reply-To"] = f"<{candidate.message_id}>"
         message["References"] = f"<{candidate.message_id}>"
     message.set_content(reply_text)
-    if port == 465:
-        with smtplib.SMTP_SSL(host, port, timeout=30) as smtp:
-            smtp.login(username, password)
-            smtp.send_message(message)
-    else:
-        with smtplib.SMTP(host, port, timeout=30) as smtp:
-            smtp.ehlo()
-            smtp.starttls()
-            smtp.ehlo()
-            smtp.login(username, password)
-            smtp.send_message(message)
+    try:
+        if port == 465:
+            with smtplib.SMTP_SSL(host, port, timeout=30) as smtp:
+                smtp.login(username, password)
+                smtp.send_message(message)
+        else:
+            with smtplib.SMTP(host, port, timeout=30) as smtp:
+                smtp.ehlo()
+                smtp.starttls()
+                smtp.ehlo()
+                smtp.login(username, password)
+                smtp.send_message(message)
+    except Exception:
+        logger.exception("SMTP send failed for message_id=%s", candidate.message_id or "<missing>")
+        raise
+
+
+def _mark_replied(message_id: str, *, summary: str, draft: str) -> None:
+    replied_at = datetime.now(timezone.utc).isoformat()
+    _update_message(message_id, "replied", summary=summary, draft=draft, replied_at=replied_at)
 
 
 def process_candidate(candidate: EmailCandidate, *, own_address: str, auto_reply: bool = False) -> EmailOutcome:
@@ -483,7 +568,7 @@ def process_candidate(candidate: EmailCandidate, *, own_address: str, auto_reply
         except Exception:
             _update_message(message_id, "send_failed", summary=analysis["summary"], draft=analysis["reply"])
             raise
-        _update_message(message_id, "replied", summary=analysis["summary"], draft=analysis["reply"])
+        _mark_replied(message_id, summary=analysis["summary"], draft=analysis["reply"])
         return EmailOutcome(message_id, "replied", analysis["summary"], analysis["reply"])
     _update_message(message_id, "pending", summary=analysis["summary"], draft=analysis["reply"])
     return EmailOutcome(message_id, "pending", analysis["summary"], analysis["reply"])
@@ -497,11 +582,52 @@ def process_unread_emails(limit: int = MAX_UNREAD) -> list[EmailOutcome]:
     for candidate in candidates:
         candidate = _safe_candidate(candidate)
         try:
-            outcomes.append(process_candidate(candidate, own_address=address, auto_reply=auto_reply))
+            outcomes.append(process_candidate(
+                candidate,
+                own_address=address,
+                auto_reply=auto_reply and candidate.is_unread,
+            ))
         except Exception:
             # فشل رسالة واحدة لا يمنع فحص بقية البريد، ويظهر السبب كاملاً في السجل.
             logger.exception("Email triage failed for message_id=%s", candidate.message_id or "<missing>")
             outcomes.append(EmailOutcome(candidate.message_id, "failed"))
+    return outcomes
+
+
+def process_recent_emails(*, sender: str = "", subject: str = "", since_days: int = 30,
+                          limit: int = MAX_RECENT) -> list[EmailOutcome]:
+    """Analyze recent messages regardless of read status without repeating sent replies."""
+    address, _, _ = _email_config()
+    candidates = fetch_recent_messages(sender=sender, subject=subject, since_days=since_days, limit=limit)
+    auto_reply = os.getenv("EMAIL_AUTO_REPLY", "false").strip().casefold() in {"1", "true", "yes", "on"}
+    outcomes: list[EmailOutcome] = []
+    for candidate in candidates:
+        candidate = _safe_candidate(candidate)
+        message_id = _normalize_message_id(candidate.message_id)
+        try:
+            if message_id:
+                state = _get_message_state(message_id)
+                if state:
+                    status = safe_str(state.get("status"))
+                    if status == "pending":
+                        outcomes.append(EmailOutcome(message_id, status, safe_str(state.get("summary")), safe_str(state.get("draft"))))
+                        continue
+                    if status == "replied":
+                        outcomes.append(EmailOutcome(message_id, status, safe_str(state.get("summary"))))
+                        continue
+                    if status == "send_failed":
+                        outcomes.append(EmailOutcome(message_id, status, safe_str(state.get("summary")), safe_str(state.get("draft"))))
+                        continue
+                    if status != "analysis_failed":
+                        continue
+            outcomes.append(process_candidate(
+                candidate,
+                own_address=address,
+                auto_reply=auto_reply and candidate.is_unread,
+            ))
+        except Exception:
+            logger.exception("Recent email check failed for message_id=%s", message_id or "<missing>")
+            outcomes.append(EmailOutcome(message_id, "failed"))
     return outcomes
 
 
@@ -518,19 +644,21 @@ def approve_and_send(message_id: str) -> bool:
     except Exception:
         _update_message(normalized, "pending", summary=safe_str(pending.get("summary")), draft=safe_str(pending.get("draft")))
         raise
-    _update_message(normalized, "replied", summary=safe_str(pending.get("summary")), draft=safe_str(pending.get("draft")))
+    _mark_replied(normalized, summary=safe_str(pending.get("summary")), draft=safe_str(pending.get("draft")))
     return True
 
 
-def format_outcomes(outcomes: list[EmailOutcome]) -> str:
+def format_outcomes(outcomes: list[EmailOutcome], *, include_replied: bool = False) -> str:
     if not outcomes:
-        return "لا توجد رسائل غير مقروءة حديثة تستوفي شروط الفحص."
+        return "لا توجد رسائل مهمة حديثة غير مُجاب عنها تستوفي شروط الفحص."
     reports = []
     for item in outcomes:
         if item.status == "pending":
             reports.append(f"🔴 رسالة مهمة جداً\nالمعرف: {item.message_id}\nالملخص: {item.summary}\nمسودة الرد:\n{item.draft}\nللموافقة والإرسال: /emailreply {item.message_id}")
-        elif item.status == "replied":
+        elif item.status == "replied" and include_replied:
             reports.append(f"✅ ردّ منجيز على رسالة مهمة جداً.\nالمعرف: {item.message_id}\nالملخص: {item.summary}")
-        elif item.status == "duplicate":
-            reports.append(f"تم تجاهل رسالة سبق التعامل معها: {item.message_id}")
-    return "\n\n".join(reports) if reports else "تم فحص الرسائل الحديثة؛ لا توجد رسائل مهمة جداً تحتاج إلى متابعة."
+        elif item.status == "send_failed":
+            reports.append(f"⚠️ لم يُؤكَّد إرسال الرد على الرسالة {item.message_id}؛ لم تتم إعادة المحاولة تلقائياً.\nالملخص: {item.summary}\nالمسودة:\n{item.draft}")
+        elif item.status in {"failed", "analysis_failed"}:
+            reports.append(f"⚠️ تعذرت معالجة الرسالة {item.message_id}؛ راجع سجل الخدمة.")
+    return "\n\n".join(reports) if reports else "تم فحص الرسائل الحديثة؛ لا توجد رسائل مهمة غير مُجاب عنها."

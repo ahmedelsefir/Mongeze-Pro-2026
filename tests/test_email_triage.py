@@ -1,7 +1,21 @@
 import unittest
+import json
 from unittest.mock import patch
 
-from email_triage import EmailCandidate, _claim_message, process_candidate, process_unread_emails, should_ignore
+import llm_brain
+from email_triage import (
+    EmailCandidate,
+    EmailOutcome,
+    _claim_message,
+    _mark_replied,
+    _fetch_recent_messages,
+    fetch_recent_messages,
+    process_candidate,
+    process_recent_emails,
+    process_unread_emails,
+    send_email_reply,
+    should_ignore,
+)
 
 
 class EmailTriageTests(unittest.TestCase):
@@ -82,6 +96,172 @@ class EmailTriageTests(unittest.TestCase):
             self.assertTrue(_claim_message("client-1@example.com", "customer@example.com"))
         self.assertEqual(request.call_count, 2)
         self.assertEqual(request.call_args_list[1].kwargs["query"]["status"], "eq.analysis_failed")
+
+    def test_relay_posts_required_json_and_validates_success_response(self):
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return b'{"ok": true}'
+
+        with (
+            patch.dict("os.environ", {"EMAIL_RELAY_URL": "https://script.example/exec"}, clear=True),
+            patch("email_triage.urllib.request.urlopen", return_value=Response()) as urlopen,
+            patch("email_triage._email_config") as email_config,
+        ):
+            send_email_reply(self.candidate(), "Thanks for your email.")
+
+        request = urlopen.call_args.args[0]
+        self.assertEqual(request.get_method(), "POST")
+        self.assertEqual(request.get_header("Content-type"), "application/json")
+        self.assertEqual(
+            json.loads(request.data),
+            {"to": "customer@example.com", "subject": "Re: Request for camera installation", "body": "Thanks for your email."},
+        )
+        email_config.assert_not_called()
+
+    def test_relay_failure_does_not_fall_back_to_smtp(self):
+        class Response:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return b'{"ok": false}'
+
+        with (
+            patch.dict("os.environ", {"EMAIL_RELAY_URL": "https://script.example/exec"}, clear=True),
+            patch("email_triage.urllib.request.urlopen", return_value=Response()),
+            patch("email_triage.smtplib.SMTP") as smtp,
+            self.assertLogs("email_triage", level="ERROR"),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "relay send failed"):
+                send_email_reply(self.candidate(), "Reply")
+        smtp.assert_not_called()
+
+    def test_smtp_is_used_only_when_relay_url_is_unset(self):
+        with (
+            patch.dict("os.environ", {
+                "EMAIL_RELAY_URL": "",
+                "EMAIL_ADDRESS": "owner@example.com",
+                "EMAIL_IMAP_PASSWORD": "app-password",
+            }, clear=True),
+            patch("email_triage.smtplib.SMTP") as smtp_factory,
+        ):
+            send_email_reply(self.candidate(), "Reply")
+
+        smtp_factory.assert_called_once()
+        smtp_factory.return_value.__enter__.return_value.send_message.assert_called_once()
+
+    def test_recent_search_fetches_read_messages_and_filters_sender_subject(self):
+        raw_message = (
+            b"From: Customer <customer@example.com>\r\n"
+            b"Subject: Quote request\r\n"
+            b"Date: Tue, 15 Dec 2026 10:00:00 +0000\r\n"
+            b"Message-ID: <read-message@example.com>\r\n"
+            b"Content-Type: text/plain; charset=utf-8\r\n\r\n"
+            b"Please send a quote."
+        )
+
+        class FakeImap:
+            def __init__(self):
+                self.search_args = []
+
+            def login(self, *_args):
+                pass
+
+            def select(self, _mailbox, readonly=False):
+                self.readonly = readonly
+                return "OK", []
+
+            def uid(self, command, *args):
+                if command == "search":
+                    self.search_args.append(args)
+                    return "OK", [b""] if "UNSEEN" in args else [b"1"]
+                if args[-1] == "(RFC822)":
+                    return "OK", [(b"1 (RFC822)", raw_message)]
+                return "OK", []
+
+            def logout(self):
+                pass
+
+        client = FakeImap()
+        with (
+            patch("email_triage._email_config", return_value=("owner@example.com", "owner", "password")),
+            patch("email_triage.imaplib.IMAP4_SSL", return_value=client),
+        ):
+            results = _fetch_recent_messages(limit=5, since_days=30, unread_only=False)
+
+        self.assertTrue(client.readonly)
+        self.assertIn("UNSEEN", client.search_args[0])
+        self.assertNotIn("UNSEEN", client.search_args[1])
+        self.assertEqual(results[0].message_id, "read-message@example.com")
+        self.assertFalse(results[0].is_unread)
+        self.assertEqual(results[0].received_at, "2026-12-15T10:00:00+00:00")
+        with patch("email_triage._fetch_recent_messages", return_value=results):
+            filtered = fetch_recent_messages(sender="CUSTOMER", subject="quote")
+            no_matches = fetch_recent_messages(sender="missing")
+        self.assertEqual(len(filtered), 1)
+        self.assertEqual(no_matches, [])
+
+    def test_recent_check_returns_saved_pending_draft_without_reanalyzing(self):
+        candidate = self.candidate()
+        with (
+            patch("email_triage._email_config", return_value=("owner@example.com", "owner", "password")),
+            patch("email_triage.fetch_recent_messages", return_value=[candidate]),
+            patch("email_triage._get_message_state", return_value={
+                "status": "pending", "summary": "طلب عرض سعر", "draft": "سنرسل عرض السعر قريباً."
+            }),
+            patch("email_triage.analyze_critical_email") as analyze,
+        ):
+            outcomes = process_recent_emails()
+
+        self.assertEqual(outcomes[0].status, "pending")
+        self.assertEqual(outcomes[0].draft, "سنرسل عرض السعر قريباً.")
+        analyze.assert_not_called()
+
+    def test_auto_reply_does_not_send_on_read_messages(self):
+        candidate = self.candidate(is_unread=False)
+        with (
+            patch.dict("os.environ", {"EMAIL_AUTO_REPLY": "true"}),
+            patch("email_triage._email_config", return_value=("owner@example.com", "owner", "password")),
+            patch("email_triage.fetch_recent_messages", return_value=[candidate]),
+            patch("email_triage._get_message_state", return_value=None),
+            patch("email_triage.process_candidate", return_value=EmailOutcome(candidate.message_id, "pending")) as process,
+        ):
+            process_recent_emails()
+
+        self.assertFalse(process.call_args.kwargs["auto_reply"])
+
+    def test_successful_reply_log_includes_timestamp(self):
+        with patch("email_triage._update_message") as update:
+            _mark_replied("message@example.com", summary="Important", draft="Thanks")
+
+        kwargs = update.call_args.kwargs
+        self.assertEqual(update.call_args.args, ("message@example.com", "replied"))
+        self.assertTrue(kwargs["replied_at"].endswith("+00:00"))
+
+    def test_recent_search_tool_is_owner_only_and_dispatched(self):
+        tool_names = {item["function"]["name"] for item in llm_brain._task_tools()}
+        self.assertIn("search_recent_emails", tool_names)
+
+        with patch("llm_brain.tool_search_recent_emails", return_value="draft found") as search:
+            denied = llm_brain._execute_tool("search_recent_emails", {"sender": "client@example.com"}, False)
+            allowed = llm_brain._execute_tool(
+                "search_recent_emails",
+                {"sender": "client@example.com", "subject": "Quote", "days": 7},
+                True,
+            )
+
+        self.assertIn("متاحة للمالك فقط", denied)
+        self.assertEqual(allowed, "draft found")
+        search.assert_called_once_with("client@example.com", "Quote", 7)
 
     def test_analysis_failure_is_logged_and_does_not_stop_later_messages(self):
         first, second = self.candidate(message_id="first@example.com"), self.candidate(message_id="second@example.com")

@@ -62,9 +62,9 @@ jobs:
           LLM_PROVIDER: openrouter
           LLM_BASE_URL: https://openrouter.ai/api/v1
           LLM_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          LLM_MODEL: openrouter/free
+          LLM_MODEL: openai/gpt-4o-mini
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          OPENROUTER_MODEL: openrouter/free
+          OPENROUTER_MODEL: openai/gpt-4o-mini
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
 

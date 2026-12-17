@@ -61,7 +61,7 @@ _OPENROUTER_FALLBACK_MODELS = (
     "nvidia/nemotron-3.5-lightning:free",
     "google/gemma-4-31b-it:free",
 )
-_GEMINI_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-2.0-flash")
+_GEMINI_FALLBACK_MODELS = ("gemini-2.5-flash", "gemini-3.5-flash-lite")
 _OPENROUTER_DEFAULT_MODEL = "openrouter/free"
 _UNSUPPORTED_CHAT_MODEL_TERMS = ("tts", "audio", "native-audio", "embedding", "imagen", "veo", "live")
 _TASK_STATUSES = {"open", "in_progress", "completed", "cancelled"}
@@ -370,6 +370,7 @@ def _chat_completion_with_fallback(base_url: str, key: str, model: str,
         )
     attempted: set[tuple[str, str]] = set()
     last_error: LLMProviderError | None = None
+    last_primary_error: LLMProviderError | None = None
     for candidate_url, candidate_key, candidate_model, candidate_provider in candidates:
         identity = (candidate_url, candidate_model)
         if identity in attempted:
@@ -384,6 +385,8 @@ def _chat_completion_with_fallback(base_url: str, key: str, model: str,
                 return answer, candidate_model
             except LLMProviderError as error:
                 last_error = error
+                if candidate_provider == provider:
+                    last_primary_error = error
                 logger.warning("LLM model attempt failed (provider=%s, model=%s, status=%s): %s", candidate_provider, candidate_model, error.status, error)
                 if error.retryable and retries < _MAX_RETRIES:
                     time.sleep(backoff)
@@ -391,6 +394,8 @@ def _chat_completion_with_fallback(base_url: str, key: str, model: str,
                     retries += 1
                     continue
                 break
+    if last_primary_error is not None:
+        raise last_primary_error
     if last_error is not None:
         raise last_error
     raise RuntimeError("No LLM chat models were available to try.")

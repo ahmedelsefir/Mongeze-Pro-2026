@@ -3,3 +3,4 @@ fastapi>=0.110,<1.0
 uvicorn[standard]>=0.29,<1.0
 pydantic>=2.6,<3.0
 python-telegram-bot>=21,<23
+starlette>=1.0.1 # not directly required, pinned by Snyk to avoid a vulnerability

@@ -9,6 +9,8 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
+_FACTS_PAGE_SIZE = 1000
+
 
 def _configuration() -> tuple[str, str]:
     base = (os.getenv("EXTERNAL_SUPABASE_URL") or os.getenv("SUPABASE_URL") or "").strip().rstrip("/")
@@ -82,11 +84,27 @@ def save_fact(content: str) -> dict[str, Any]:
 
 
 def list_facts(query: str = "") -> list[dict[str, Any]]:
-    """Read saved facts from public.agent_facts."""
-    params = {"select": "id,content,created_at", "order": "created_at.desc", "limit": "100"}
+    """Read every saved text fact, paging through public.agent_facts."""
     if query.strip():
-        params["content"] = f"ilike.%{query.strip()}%"
-    rows = _request(method="GET", query=params)
-    if not isinstance(rows, list):
-        raise RuntimeError("Supabase returned an invalid fact list from public.agent_facts.")
-    return rows
+        content_filter = f"ilike.%{query.strip()}%"
+    else:
+        content_filter = ""
+
+    facts: list[dict[str, Any]] = []
+    offset = 0
+    while True:
+        params = {
+            "select": "id,content,created_at",
+            "order": "created_at.desc,id.desc",
+            "limit": str(_FACTS_PAGE_SIZE),
+            "offset": str(offset),
+        }
+        if content_filter:
+            params["content"] = content_filter
+        rows = _request(method="GET", query=params)
+        if not isinstance(rows, list):
+            raise RuntimeError("Supabase returned an invalid fact list from public.agent_facts.")
+        facts.extend(row for row in rows if isinstance(row, dict) and isinstance(row.get("content"), str))
+        if len(rows) < _FACTS_PAGE_SIZE:
+            return facts
+        offset += _FACTS_PAGE_SIZE

@@ -9,7 +9,9 @@ from email_triage import (
     EmailOutcome,
     _claim_message,
     _mark_replied,
+    _build_model_candidates,
     _fetch_recent_messages,
+    analyze_critical_email,
     fetch_recent_messages,
     process_candidate,
     process_recent_emails,
@@ -31,6 +33,36 @@ class EmailTriageTests(unittest.TestCase):
         }
         values.update(overrides)
         return EmailCandidate(**values)
+
+    @patch.dict("os.environ", {
+        "LLM_PROVIDER": "gemini",
+        "GEMINI_API_KEY": "gemini-key",
+        "LLM_BASE_URL": "https://openrouter.ai/api/v1",
+        "OPENROUTER_API_KEY": "router-key",
+        "OPENROUTER_MODEL": "meta-llama/llama-3.3-70b-instruct",
+        "GROQ_API_KEY": "groq-key",
+    }, clear=True)
+    def test_email_models_use_gemini_then_free_openrouter_and_groq(self):
+        candidates = _build_model_candidates()
+
+        self.assertEqual(
+            [(base_url, model) for base_url, _key, model, _label in candidates],
+            [
+                ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-3.5-flash-lite"),
+                ("https://openrouter.ai/api/v1", "openrouter/free"),
+                ("https://api.groq.com/openai/v1", "llama-3.1-8b-instant"),
+            ],
+        )
+
+    @patch.dict("os.environ", {"LLM_PROVIDER": "gemini", "GEMINI_API_KEY": "gemini-key"}, clear=True)
+    @patch("email_triage._chat_completion", return_value={"content": '{"important": false}'})
+    @patch("email_triage.list_facts", return_value=[{"content": "واتساب: 0123456789"}])
+    def test_email_prompt_includes_current_facts_and_contact_restrictions(self, _facts, chat):
+        analyze_critical_email(self.candidate())
+
+        system_prompt = chat.call_args.args[3][0]["content"]
+        self.assertIn("واتساب: 0123456789", system_prompt)
+        self.assertIn("غير متوفر حالياً", system_prompt)
 
     def test_ignores_no_reply_sender_before_model_or_reply(self):
         candidate = self.candidate(sender="no-reply@service.example")

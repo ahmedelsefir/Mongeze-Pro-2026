@@ -11,6 +11,7 @@ import { getDb } from "../../db/client";
 
 const SUPABASE_CONFIGURATION_HINT =
   "Check EXTERNAL_SUPABASE_URL / EXTERNAL_SUPABASE_ANON_KEY (preferred) or SUPABASE_URL / SUPABASE_ANON_KEY, and verify database permissions.";
+const FACTS_PAGE_SIZE = 1000;
 
 function errorMessage(error: unknown): string {
   if (error instanceof Error) return error.message;
@@ -143,19 +144,25 @@ export async function saveFact(content: string): Promise<MemoryFact> {
 
 export async function listFacts(query = ""): Promise<MemoryFact[]> {
   return withDbError("list memory facts", async () => {
-    let request = getDb()
-      .from("agent_facts")
-      .select("id, content, created_at")
-      .order("created_at", { ascending: false })
-      .limit(100);
-    if (query.trim()) request = request.ilike("content", `%${query.trim()}%`);
-    const { data, error } = await request;
-    checkDbError("list memory facts", error);
-    return (data ?? []).map((row) => ({
-      id: row.id,
-      content: row.content,
-      createdAt: row.created_at,
-    }));
+    const facts: MemoryFact[] = [];
+    for (let offset = 0; ; offset += FACTS_PAGE_SIZE) {
+      let request = getDb()
+        .from("agent_facts")
+        .select("id, content, created_at")
+        .order("created_at", { ascending: false })
+        .order("id", { ascending: false })
+        .range(offset, offset + FACTS_PAGE_SIZE - 1);
+      if (query.trim()) request = request.ilike("content", `%${query.trim()}%`);
+      const { data, error } = await request;
+      checkDbError("list memory facts", error);
+      const page = data ?? [];
+      facts.push(...page.map((row) => ({
+        id: row.id,
+        content: row.content,
+        createdAt: row.created_at,
+      })));
+      if (page.length < FACTS_PAGE_SIZE) return facts;
+    }
   });
 }
 

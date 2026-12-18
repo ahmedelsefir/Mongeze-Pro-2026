@@ -42,6 +42,39 @@ BUSINESS_KEYWORDS = (
     "urgent",
     "important",
 )
+AUTOMATED_SENDER_MARKERS = (
+    "no-reply",
+    "noreply",
+    "do-not-reply",
+    "donotreply",
+    "mailer-daemon",
+    "notification",
+    "notifications",
+    "alerts",
+    "automated",
+    "bot",
+)
+AUTOMATED_PLATFORM_DOMAINS = (
+    "github.com",
+    "gitlab.com",
+    "slack.com",
+    "notion.so",
+    "linear.app",
+    "atlassian.net",
+    "trello.com",
+    "asana.com",
+    "figma.com",
+    "vercel.com",
+    "netlify.com",
+    "sentry.io",
+    "circleci.com",
+    "buildkite.com",
+)
+AUTOMATED_SUBJECT_PATTERN = re.compile(
+    r"\b(?:weekly|daily)\s+digest\b|\b(?:build|deployment|workflow)\s+(?:failed|succeeded|completed)\b|"
+    r"\bpull request\b|\bmerge request\b|\bci/cd\b|\bactivity digest\b",
+    re.IGNORECASE,
+)
 MAX_UNREAD = 5
 MAX_RECENT = 50
 MAX_BODY_CHARS = 8_000
@@ -338,16 +371,33 @@ def fetch_recent_messages(*, sender: str = "", subject: str = "", since_days: in
     return matches
 
 
-def should_ignore(candidate: EmailCandidate, own_address: str) -> bool:
+def _is_automated_candidate(candidate: EmailCandidate) -> bool:
+    sender = candidate.sender.casefold().strip()
+    local_part, separator, domain = sender.partition("@")
+    if (
+        candidate.list_headers
+        or candidate.auto_submitted
+        or candidate.promotions
+        or any(marker in local_part for marker in AUTOMATED_SENDER_MARKERS)
+    ):
+        return True
+    if separator and any(domain == item or domain.endswith(f".{item}") for item in AUTOMATED_PLATFORM_DOMAINS):
+        return True
+    return bool(AUTOMATED_SUBJECT_PATTERN.search(candidate.subject))
+
+
+def should_ignore(
+    candidate: EmailCandidate,
+    own_address: str,
+    *,
+    include_automated: bool = False,
+) -> bool:
     sender = candidate.sender.casefold().strip()
     if not sender or sender == own_address.casefold().strip():
         return True
-    local_part = sender.partition("@")[0]
-    if re.search(r"(?:^|[._+-])(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|mailer[-_.]?daemon)(?:$|[._+-])", local_part):
+    if not include_automated and _is_automated_candidate(candidate):
         return True
-    if re.search(r"(?:^|[._+-])notifications(?:$|[._+-])", local_part):
-        return True
-    if candidate.list_headers or candidate.auto_submitted or candidate.promotions or candidate.in_reply_to:
+    if candidate.in_reply_to and not include_automated:
         return True
     return False
 
@@ -545,7 +595,13 @@ def _mark_replied(message_id: str, *, summary: str, draft: str) -> None:
     _update_message(message_id, "replied", summary=summary, draft=draft, replied_at=replied_at)
 
 
-def process_candidate(candidate: EmailCandidate, *, own_address: str, auto_reply: bool = False) -> EmailOutcome:
+def process_candidate(
+    candidate: EmailCandidate,
+    *,
+    own_address: str,
+    auto_reply: bool = False,
+    include_automated: bool = False,
+) -> EmailOutcome:
     candidate = _safe_candidate(candidate)
     own_address = safe_str(own_address)
     message_id = _normalize_message_id(candidate.message_id)
@@ -553,10 +609,11 @@ def process_candidate(candidate: EmailCandidate, *, own_address: str, auto_reply
         return EmailOutcome("", "missing_id")
     if not _claim_message(message_id, candidate.sender):
         return EmailOutcome(message_id, "duplicate")
-    if should_ignore(candidate, own_address):
+    automated = _is_automated_candidate(candidate)
+    if should_ignore(candidate, own_address, include_automated=include_automated):
         _update_message(message_id, "ignored")
         return EmailOutcome(message_id, "ignored")
-    if not _is_important_candidate(candidate):
+    if not include_automated and not _is_important_candidate(candidate):
         _update_message(message_id, "not_critical")
         return EmailOutcome(message_id, "not_critical")
     try:
@@ -566,6 +623,10 @@ def process_candidate(candidate: EmailCandidate, *, own_address: str, auto_reply
         logger.exception("Email analysis failed for message_id=%s; marking analysis_failed", message_id)
         _update_message(message_id, "analysis_failed")
         return EmailOutcome(message_id, "analysis_failed")
+    if analysis is None and include_automated and automated:
+        summary = f"رسالة آلية من {candidate.sender}: {candidate.subject}".strip()
+        _update_message(message_id, "not_critical", summary=summary)
+        return EmailOutcome(message_id, "not_critical", summary)
     if analysis is None:
         analysis = _fallback_analysis(candidate)
     if auto_reply:
@@ -607,6 +668,7 @@ def process_recent_emails(*, sender: str = "", subject: str = "", since_days: in
     address, _, _ = _email_config()
     candidates = fetch_recent_messages(sender=sender, subject=subject, since_days=since_days, limit=limit)
     auto_reply = os.getenv("EMAIL_AUTO_REPLY", "false").strip().casefold() in {"1", "true", "yes", "on"}
+    include_automated = bool(safe_str(sender).strip() or safe_str(subject).strip())
     outcomes: list[EmailOutcome] = []
     for candidate in candidates:
         message_id = ""
@@ -617,6 +679,8 @@ def process_recent_emails(*, sender: str = "", subject: str = "", since_days: in
                 state = _get_message_state(message_id)
                 if state:
                     status = safe_str(state.get("status"))
+                    if state.get("replied_at"):
+                        continue
                     if status == "pending":
                         outcomes.append(EmailOutcome(message_id, status, safe_str(state.get("summary")), safe_str(state.get("draft"))))
                         continue
@@ -631,7 +695,8 @@ def process_recent_emails(*, sender: str = "", subject: str = "", since_days: in
             outcomes.append(process_candidate(
                 candidate,
                 own_address=address,
-                auto_reply=auto_reply and candidate.is_unread,
+                auto_reply=auto_reply and candidate.is_unread and not include_automated,
+                include_automated=include_automated,
             ))
         except Exception:
             logger.exception("Recent email check failed for message_id=%s", message_id or "<missing>")
@@ -667,6 +732,8 @@ def format_outcomes(outcomes: list[EmailOutcome], *, include_replied: bool = Fal
             reports.append(f"✅ ردّ منجيز على رسالة مهمة جداً.\nالمعرف: {item.message_id}\nالملخص: {item.summary}")
         elif item.status == "send_failed":
             reports.append(f"⚠️ لم يُؤكَّد إرسال الرد على الرسالة {item.message_id}؛ لم تتم إعادة المحاولة تلقائياً.\nالملخص: {item.summary}\nالمسودة:\n{item.draft}")
+        elif item.status == "not_critical" and include_replied:
+            reports.append(f"ℹ️ الرسالة {item.message_id} مطابقة للبحث لكنها ليست رسالة مهمة:\n{item.summary}")
         elif item.status in {"failed", "analysis_failed"}:
             reports.append(f"⚠️ تعذرت معالجة الرسالة {item.message_id}؛ راجع سجل الخدمة.")
     return "\n\n".join(reports) if reports else "تم فحص الرسائل الحديثة؛ لا توجد رسائل مهمة غير مُجاب عنها."

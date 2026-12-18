@@ -53,6 +53,58 @@ class LLMRetryAndToolTests(unittest.TestCase):
             ("https://generativelanguage.googleapis.com/v1beta/openai", "gemini-key", "gemini-3.5-flash-lite"),
         )
 
+    def test_remember_tool_requires_an_explicit_save_request(self):
+        self.assertTrue(llm_brain._explicit_memory_save_request("احفظ أن موعد الاجتماع يوم الأحد"))
+        self.assertTrue(llm_brain._explicit_memory_save_request("Please remember that the office closes at 5."))
+        self.assertFalse(llm_brain._explicit_memory_save_request("شكراً، موعد الاجتماع يوم الأحد"))
+        self.assertFalse(llm_brain._explicit_memory_save_request("لا تحفظ هذه المعلومة"))
+
+        with patch("llm_brain.tool_remember", return_value="saved") as remember:
+            blocked = llm_brain._execute_tool("remember", {"fact": "ordinary message"}, True)
+            allowed = llm_brain._execute_tool(
+                "remember",
+                {"fact": "explicit request"},
+                True,
+                allow_memory_save=llm_brain._explicit_memory_save_request("احفظ هذه المعلومة"),
+            )
+
+        self.assertIn("لم أحفظ شيئاً", blocked)
+        self.assertEqual(allowed, "saved")
+        remember.assert_called_once_with("explicit request")
+
+    @patch.dict("os.environ", {"LLM_PROVIDER": "openrouter"}, clear=True)
+    @patch("llm_brain._provider_config", return_value=("https://llm.example/v1", "key", "model"))
+    @patch("llm_brain._chat_completion_with_fallback")
+    def test_remember_tool_is_gated_by_the_current_user_message(self, chat, _provider):
+        remember_call = {
+            "id": "remember-1",
+            "type": "function",
+            "function": {"name": "remember", "arguments": '{"fact":"office closes at 5"}'},
+        }
+        chat.side_effect = [
+            ({"tool_calls": [remember_call]}, "model"),
+            ({"content": "Done."}, "model"),
+            ({"tool_calls": [remember_call]}, "model"),
+            ({"content": "Saved."}, "model"),
+        ]
+
+        with patch("llm_brain.tool_remember", return_value="saved") as remember:
+            normal_reply = llm_brain.respond_with_llm(
+                "The office closes at 5.",
+                is_owner=True,
+                session_id="normal-memory-turn",
+            )
+            remember.assert_not_called()
+            explicit_reply = llm_brain.respond_with_llm(
+                "احفظ أن المكتب يغلق الساعة الخامسة.",
+                is_owner=True,
+                session_id="explicit-memory-turn",
+            )
+
+        self.assertEqual(normal_reply, "Done.")
+        self.assertEqual(explicit_reply, "Saved.")
+        remember.assert_called_once_with("office closes at 5")
+
     @patch.dict("os.environ", {}, clear=True)
     def test_default_fallbacks_start_with_gemini_and_avoid_free_models(self):
         models = llm_brain._configured_fallback_models()

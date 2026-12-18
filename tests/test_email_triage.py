@@ -80,6 +80,76 @@ class EmailTriageTests(unittest.TestCase):
         self.assertEqual(result.status, "ignored")
         analyze.assert_not_called()
 
+    def test_platform_notifications_are_filtered_before_model_by_default(self):
+        candidate = self.candidate(
+            sender="notifications@github.com",
+            subject="Build failed: production",
+            body="The deployment workflow failed.",
+        )
+        with patch("email_triage._claim_message", return_value=True), patch("email_triage._update_message") as update, patch("email_triage.analyze_critical_email") as analyze:
+            result = process_candidate(candidate, own_address="owner@example.com")
+
+        self.assertEqual(result.status, "ignored")
+        update.assert_called_once_with(candidate.message_id, "ignored")
+        analyze.assert_not_called()
+
+    def test_explicit_sender_search_can_include_automated_messages(self):
+        candidate = self.candidate(sender="notifications@github.com", is_unread=True)
+        with (
+            patch.dict("os.environ", {"EMAIL_AUTO_REPLY": "true"}),
+            patch("email_triage._email_config", return_value=("owner@example.com", "owner", "password")),
+            patch("email_triage.fetch_recent_messages", return_value=[candidate]),
+            patch("email_triage._get_message_state", return_value=None),
+            patch("email_triage.process_candidate", return_value=EmailOutcome(candidate.message_id, "pending")) as process,
+        ):
+            process_recent_emails(sender="notifications@github.com")
+
+        self.assertTrue(process.call_args.kwargs["include_automated"])
+        self.assertFalse(process.call_args.kwargs["auto_reply"])
+
+    def test_explicit_automated_search_is_classified_without_creating_a_reply(self):
+        candidate = self.candidate(sender="notifications@github.com")
+        with (
+            patch("email_triage._claim_message", return_value=True),
+            patch("email_triage._update_message") as update,
+            patch("email_triage.analyze_critical_email", return_value=None) as analyze,
+            patch("email_triage.send_email_reply") as send,
+        ):
+            result = process_candidate(
+                candidate,
+                own_address="owner@example.com",
+                auto_reply=True,
+                include_automated=True,
+            )
+
+        self.assertEqual(result.status, "not_critical")
+        self.assertIn(candidate.subject, result.summary)
+        analyze.assert_called_once_with(candidate)
+        update.assert_called_once_with(candidate.message_id, "not_critical", summary=result.summary)
+        send.assert_not_called()
+
+    def test_recent_processing_skips_terminal_and_previously_replied_states(self):
+        candidates = [
+            self.candidate(message_id=f"{status}@example.com")
+            for status in ("replied", "ignored", "not_critical", "pending")
+        ]
+        states = [
+            {"status": "replied"},
+            {"status": "ignored"},
+            {"status": "not_critical"},
+            {"status": "pending", "replied_at": "2026-12-17T10:00:00+00:00"},
+        ]
+        with (
+            patch("email_triage._email_config", return_value=("owner@example.com", "owner", "password")),
+            patch("email_triage.fetch_recent_messages", return_value=candidates),
+            patch("email_triage._get_message_state", side_effect=states),
+            patch("email_triage.process_candidate") as process,
+        ):
+            outcomes = process_recent_emails()
+
+        self.assertEqual([outcome.status for outcome in outcomes], ["replied"])
+        process.assert_not_called()
+
     def test_sender_match_and_auto_generated_messages_are_ignored(self):
         self.assertTrue(should_ignore(self.candidate(), "customer@example.com"))
         self.assertTrue(should_ignore(self.candidate(auto_submitted=True), "owner@example.com"))

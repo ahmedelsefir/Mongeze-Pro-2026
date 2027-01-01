@@ -158,6 +158,7 @@ def tool_web_search(query: str) -> str:
             raw = raw[:_WEB_RESPONSE_BYTES]
         parser = _SearchResultsParser()
         parser.feed(raw.decode("utf-8", errors="replace"))
+        parser.close()
         lines = []
         for result in parser.results:
             source_url = result["url"]

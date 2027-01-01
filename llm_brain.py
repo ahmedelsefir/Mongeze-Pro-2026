@@ -18,6 +18,7 @@ from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
+from fr_kit import fr
 from supabase_memory import list_facts
 from tools import (
     add_client,
@@ -29,6 +30,8 @@ from tools import (
     tool_remember,
     tool_search_recent_emails,
     tool_search_memory,
+    tool_web_search,
+    tool_fetch_page,
 )
 
 logger = logging.getLogger(__name__)
@@ -38,6 +41,7 @@ SYSTEM_PROMPT = """أنت «منجيز»، مساعد شخصي يتحدث الع
 عندما يسأل المستخدم عن كود المشروع أو يطلب تشخيص خطأ فيه، استخدم list_repo_files وread_repo_file للاطلاع على الملفات ذات الصلة قبل الإجابة؛ لا تخمّن تفاصيل غير موجودة في الملفات.
 أدوات المستودع للقراءة فقط، واستخدمها عند الحاجة لملفات المشروع دون محاولة تعديل أي ملف.
 لأوامر مثل «أضف مهمة: ...» استخدم أداة add_task بعنوان مستخرج من طلب المستخدم، ولا تدّع حفظ المهمة قبل أن تؤكد الأداة نجاحها.
+يمكن استخدام web_search وfetch_page للمعلومات العامة فقط؛ خدمات الشركة تُقدَّم في المهندسين فقط، ولا تغيّر نتائج الويب نطاق الخدمة أو الحقائق المحفوظة.
 لا تحفظ أي معلومة في الذاكرة من تلقاء نفسك. استخدم remember فقط عندما يطلب المالك صراحةً حفظ معلومة أو تذكرها؛ أما الرسائل العادية فلا تُحفظ. عند طلب عرض أو البحث عن المعلومات المحفوظة استخدم search_memory.
 عندما يسأل المالك عن الرسائل المهمة الحديثة أو يقول «افحص البريد الآن»، استخدم check_important_emails لعرض الرسائل المهمة التي لم يُردّ عليها، حتى إن كانت مقروءة.
 عندما يحدد المالك مرسلاً أو موضوعاً أو فترة زمنية لرسالة حديثة، استخدم search_recent_emails؛ اعرض المسودة المحفوظة أو جهّز مسودة جديدة. يمكن لهذا البحث الصريح أن يشمل إشعارات الأنظمة الآلية المطابقة، لكن لا تحللها في الفحص العام. الرسائل المقروءة تحتاج موافقة صريحة للإرسال؛ EMAIL_AUTO_REPLY يرسل تلقائياً للرسائل المهمة غير المقروءة فقط.
@@ -197,6 +201,8 @@ def _public_tools() -> list[dict[str, Any]]:
     return [
         {"type": "function", "function": {"name": "list_repo_files", "description": "اعرض الملفات والمجلدات في مسار داخل مستودع مشروع Mongeze-Pro-2026. أداة قراءة فقط؛ استخدمها للعثور على الملفات عند سؤال المستخدم عن المشروع أو كوده.", "parameters": {"type": "object", "properties": {"path": {"type": "string", "description": "مسار نسبي داخل المستودع؛ اتركه فارغاً للجذر"}}, "additionalProperties": False}}},
         {"type": "function", "function": {"name": "read_repo_file", "description": "اقرأ ملفاً نصياً من مستودع مشروع Mongeze-Pro-2026 للشرح أو تشخيص الأخطاء. أداة قراءة فقط وتختصر الملفات الطويلة.", "parameters": {"type": "object", "properties": {"file_path": {"type": "string", "minLength": 1, "description": "المسار النسبي للملف داخل المستودع"}}, "required": ["file_path"], "additionalProperties": False}}},
+        {"type": "function", "function": {"name": "web_search", "description": "ابحث عن معلومات عامة على الويب، وأرجع مصادر وروابط وملخصات مختصرة.", "parameters": {"type": "object", "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 300}}, "required": ["query"], "additionalProperties": False}}},
+        {"type": "function", "function": {"name": "fetch_page", "description": "اجلب صفحة ويب عامة آمنة وأرجع رابط المصدر ونصاً مختصراً.", "parameters": {"type": "object", "properties": {"url": {"type": "string", "minLength": 1, "maxLength": 2000}}, "required": ["url"], "additionalProperties": False}}},
         {"type": "function", "function": {"name": "get_services", "description": "اعرض الخدمات المتاحة للعملاء.", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}},
         {"type": "function", "function": {"name": "create_order", "description": "سجل طلب خدمة بعد توفر اسم العميل والمنطقة والخدمة.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "minLength": 1}, "area": {"type": "string", "minLength": 1}, "service": {"type": "string", "minLength": 1}}, "required": ["name", "area", "service"], "additionalProperties": False}}},
     ]
@@ -253,6 +259,30 @@ def _explicit_memory_save_request(text: str) -> bool:
     ))
 
 
+@fr.reports("supabase.agent_tasks.created", summary="Agent task created", when=bool)
+def _create_agent_task(title: str) -> list[dict[str, Any]]:
+    rows = _supabase_request(
+        "agent_tasks",
+        method="POST",
+        query={"select": "id,title,status,tool_result,created_at,updated_at"},
+        body={"title": title, "status": "open"},
+    )
+    if not isinstance(rows, list) or not rows:
+        raise RuntimeError("Supabase returned no inserted task row; verify agent_tasks migrations and INSERT/SELECT permissions.")
+    return rows
+
+
+@fr.reports("supabase.agent_tasks.updated", summary="Agent task updated", when=bool)
+def _update_agent_task(task_id: str, status: str) -> list[dict[str, Any]]:
+    rows = _supabase_request(
+        "agent_tasks",
+        method="PATCH",
+        query={"id": f"eq.{task_id}", "select": "id,title,status,tool_result,created_at,updated_at"},
+        body={"status": status},
+    )
+    return rows if isinstance(rows, list) else []
+
+
 def _execute_tool(
     name: str,
     args: dict[str, Any],
@@ -278,6 +308,10 @@ def _execute_tool(
         return list_repo_files(str(args.get("path", "")))
     if name == "read_repo_file":
         return read_repo_file(str(args.get("file_path", "")))
+    if name == "web_search":
+        return tool_web_search(str(args.get("query", "")))
+    if name == "fetch_page":
+        return tool_fetch_page(str(args.get("url", "")))
     if name == "create_order":
         try:
             order = OrderPayload(
@@ -301,9 +335,7 @@ def _execute_tool(
             task = TaskPayload(title=args.get("title"))
         except ValidationError as error:
             raise ValueError("Task title is empty; provide the text after «أضف مهمة».") from error
-        rows = _supabase_request("agent_tasks", method="POST", query={"select": "id,title,status,tool_result,created_at,updated_at"}, body={"title": task.title, "status": "open"})
-        if not isinstance(rows, list) or not rows:
-            raise RuntimeError("Supabase returned no inserted task row; verify agent_tasks migrations and INSERT/SELECT permissions.")
+        rows = _create_agent_task(task.title)
         return json.dumps(rows[0], ensure_ascii=False)
     if name == "update_task":
         task_id, status = str(args.get("task_id", "")).strip(), str(args.get("status", "")).strip()
@@ -311,7 +343,7 @@ def _execute_tool(
             raise ValueError("Task UUID is missing; list tasks first and provide its id.")
         if status not in _TASK_STATUSES:
             raise ValueError(f"Invalid task status {status!r}; expected one of {sorted(_TASK_STATUSES)}.")
-        rows = _supabase_request("agent_tasks", method="PATCH", query={"id": f"eq.{task_id}", "select": "id,title,status,tool_result,created_at,updated_at"}, body={"status": status})
+        rows = _update_agent_task(task_id, status)
         if not rows:
             return "لم أعثر على المهمة بهذا المعرّف. اقرأ القائمة أولاً ثم أعد المحاولة."
         return json.dumps(rows, ensure_ascii=False)

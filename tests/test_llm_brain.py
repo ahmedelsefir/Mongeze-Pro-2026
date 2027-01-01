@@ -82,6 +82,40 @@ class LLMRetryAndToolTests(unittest.TestCase):
         self.assertEqual(allowed, "saved")
         remember.assert_called_once_with("explicit request")
 
+    def test_web_tools_are_public_and_dispatched_without_owner_access(self):
+        names = {item["function"]["name"] for item in llm_brain._public_tools()}
+        self.assertTrue({"web_search", "fetch_page"}.issubset(names))
+
+        with (
+            patch("llm_brain.tool_web_search", return_value="search result") as search,
+            patch("llm_brain.tool_fetch_page", return_value="page result") as fetch,
+        ):
+            self.assertEqual(llm_brain._execute_tool("web_search", {"query": "topic"}, False), "search result")
+            self.assertEqual(llm_brain._execute_tool("fetch_page", {"url": "https://example.com"}, False), "page result")
+
+        search.assert_called_once_with("topic")
+        fetch.assert_called_once_with("https://example.com")
+
+    @patch("llm_brain.fr.log_action")
+    @patch("llm_brain._supabase_request")
+    def test_only_confirmed_agent_task_writes_are_reported(self, request, report):
+        request.return_value = [{"id": "task-id", "title": "Safe summary", "status": "open"}]
+        llm_brain._execute_tool("add_task", {"title": "Private task title"}, True)
+        self.assertEqual(
+            report.call_args.args,
+            ("supabase.agent_tasks.created", "Agent task created"),
+        )
+
+        report.reset_mock()
+        request.return_value = []
+        result = llm_brain._execute_tool(
+            "update_task",
+            {"task_id": "task-id", "status": "completed"},
+            True,
+        )
+        self.assertIn("لم أعثر", result)
+        report.assert_not_called()
+
     @patch.dict("os.environ", {"LLM_PROVIDER": "openrouter"}, clear=True)
     @patch("llm_brain._provider_config", return_value=("https://llm.example/v1", "key", "model"))
     @patch("llm_brain._chat_completion_with_fallback")

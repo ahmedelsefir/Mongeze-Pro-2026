@@ -3,15 +3,19 @@
 import ast
 import base64
 import csv
+import http.client
 import json
 import os
 import re
+import socket
 import threading
 from datetime import date, datetime
+from html.parser import HTMLParser
+from ipaddress import ip_address
 from pathlib import Path
 from urllib.error import HTTPError, URLError
-from urllib.parse import quote
-from urllib.request import Request, urlopen
+from urllib.parse import parse_qs, quote, urlencode, urlsplit
+from urllib.request import HTTPRedirectHandler, Request, build_opener, urlopen
 
 from pydantic import BaseModel, Field, ValidationError, field_validator
 
@@ -27,8 +31,179 @@ REMINDERS_PATH = BASE_DIR / "reminders.jsonl"
 _GITHUB_REPOSITORY = "ahmedelsefir/Mongeze-Pro-2026"
 _GITHUB_API_BASE = f"https://api.github.com/repos/{_GITHUB_REPOSITORY}"
 _MAX_REPO_OUTPUT_CHARS = 6000
+_WEB_TIMEOUT_SECONDS = 5
+_WEB_RESPONSE_BYTES = 128_000
+_WEB_TEXT_CHARS = 4000
+_WEB_SEARCH_RESULTS = 5
 _DATA_LOCK = threading.RLock()
 _ARABIC_DIGITS = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+
+
+class _WebTextParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self.title = ""
+        self._capture_title = False
+        self._hidden_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"script", "style", "noscript", "svg"}:
+            self._hidden_depth += 1
+        elif tag == "title":
+            self._capture_title = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"script", "style", "noscript", "svg"} and self._hidden_depth:
+            self._hidden_depth -= 1
+        elif tag == "title":
+            self._capture_title = False
+
+    def handle_data(self, data: str) -> None:
+        text = " ".join(data.split())
+        if not text:
+            return
+        if self._capture_title:
+            self.title += f" {text}"
+        if not self._hidden_depth:
+            self.parts.append(text)
+
+
+class _SearchResultsParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.results: list[dict[str, str]] = []
+        self._current: dict[str, str] | None = None
+        self._field: str | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        classes = set((attributes.get("class") or "").split())
+        if tag == "a" and "result__a" in classes and attributes.get("href"):
+            if self._current and self._current.get("title"):
+                self.results.append(self._current)
+            if len(self.results) < _WEB_SEARCH_RESULTS:
+                self._current = {"url": attributes["href"] or "", "title": ""}
+                self._field = "title"
+        elif "result__snippet" in classes and self._current is not None:
+            self._field = "summary"
+            self._current["summary"] = ""
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._field == "title":
+            self._field = None
+        elif tag in {"a", "div"} and self._field == "summary":
+            self._field = None
+
+    def handle_data(self, data: str) -> None:
+        if self._current is not None and self._field:
+            self._current[self._field] = (self._current.get(self._field, "") + " " + " ".join(data.split())).strip()
+
+    def close(self) -> None:
+        super().close()
+        if self._current and self._current.get("title") and len(self.results) < _WEB_SEARCH_RESULTS:
+            self.results.append(self._current)
+
+
+def _validate_web_url(url: str) -> str:
+    clean_url = str(url or "").strip()
+    if len(clean_url) > 2000:
+        raise ValueError("رابط الصفحة طويل أكثر من اللازم.")
+    parsed = urlsplit(clean_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("استخدم رابطاً عاماً كاملاً يبدأ بـ http أو https.")
+    host = parsed.hostname.rstrip(".").casefold()
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        raise ValueError("لا يمكن جلب عناوين الشبكات المحلية.")
+    try:
+        addresses = [ip_address(host)] if _is_ip_address(host) else [
+            ip_address(info[4][0]) for info in socket.getaddrinfo(host, parsed.port or (443 if parsed.scheme == "https" else 80))
+        ]
+    except (OSError, ValueError) as error:
+        raise ValueError("تعذر التحقق من عنوان الصفحة.") from error
+    if not addresses or any(not address.is_global for address in addresses):
+        raise ValueError("لا يمكن جلب عناوين الشبكات المحلية أو الخاصة.")
+    return parsed.geturl()
+
+
+def _is_ip_address(host: str) -> bool:
+    try:
+        ip_address(host)
+        return True
+    except ValueError:
+        return False
+
+
+class _SafeRedirectHandler(HTTPRedirectHandler):
+    def redirect_request(self, request, response, code, message, headers, new_url):
+        validated_url = _validate_web_url(new_url)
+        if request.full_url.startswith("https://") and not validated_url.startswith("https://"):
+            raise ValueError("تم رفض التحويل من https إلى http.")
+        return super().redirect_request(request, response, code, message, headers, validated_url)
+
+
+def tool_web_search(query: str) -> str:
+    """Search the public web with a bounded response and return source URLs and summaries."""
+    clean_query = str(query or "").strip()[:300]
+    if not clean_query:
+        return "اكتب موضوعاً واضحاً للبحث."
+    request = Request(
+        "https://html.duckduckgo.com/html/?" + urlencode({"q": clean_query}),
+        headers={"User-Agent": "Mongez/1.0 (web search)", "Accept": "text/html"},
+    )
+    try:
+        with build_opener(_SafeRedirectHandler()).open(request, timeout=_WEB_TIMEOUT_SECONDS) as response:
+            raw = response.read(_WEB_RESPONSE_BYTES + 1)
+        if len(raw) > _WEB_RESPONSE_BYTES:
+            raw = raw[:_WEB_RESPONSE_BYTES]
+        parser = _SearchResultsParser()
+        parser.feed(raw.decode("utf-8", errors="replace"))
+        parser.close()
+        lines = []
+        for result in parser.results:
+            source_url = result["url"]
+            if source_url.startswith("//"):
+                source_url = f"https:{source_url}"
+            if source_url.startswith("/"):
+                continue
+            parsed = urlsplit(source_url)
+            if parsed.hostname == "duckduckgo.com" and parsed.path.startswith("/l/"):
+                source_url = parse_qs(parsed.query).get("uddg", [source_url])[0]
+            if not source_url.startswith(("http://", "https://")):
+                continue
+            lines.append(
+                f"• {result['title'][:200]}\n  Source: {source_url[:1000]}\n"
+                f"  Summary: {result.get('summary', 'لا يوجد ملخص متاح.')[:500]}"
+            )
+        return "\n".join(lines) if lines else "لم تظهر نتائج ويب مناسبة."
+    except (http.client.HTTPException, HTTPError, URLError, TimeoutError, OSError, ValueError) as error:
+        return f"تعذر البحث في الويب بأمان ({type(error).__name__})."
+
+
+def tool_fetch_page(url: str) -> str:
+    """Fetch a public web page, strip markup, and return bounded text with its source URL."""
+    try:
+        source_url = _validate_web_url(url)
+        request = Request(
+            source_url,
+            headers={"User-Agent": "Mongez/1.0 (page summary)", "Accept": "text/html,text/plain"},
+        )
+        opener = build_opener(_SafeRedirectHandler())
+        with opener.open(request, timeout=_WEB_TIMEOUT_SECONDS) as response:
+            raw = response.read(_WEB_RESPONSE_BYTES + 1)
+            final_url = response.geturl()
+        text_was_truncated = len(raw) > _WEB_RESPONSE_BYTES
+        parser = _WebTextParser()
+        parser.feed(raw[:_WEB_RESPONSE_BYTES].decode("utf-8", errors="replace"))
+        text = re.sub(r"\s+", " ", " ".join(parser.parts)).strip()
+        summary = text[:_WEB_TEXT_CHARS]
+        if text_was_truncated or len(text) > _WEB_TEXT_CHARS:
+            summary += "…"
+        if not summary:
+            summary = parser.title.strip() or "لم يُعثر على نص قابل للعرض."
+        return f"Source: {final_url[:1000]}\nSummary: {summary}"
+    except (http.client.HTTPException, HTTPError, URLError, TimeoutError, OSError, ValueError) as error:
+        return f"تعذر جلب الصفحة بأمان ({type(error).__name__})."
 
 
 class ClientOrderSchema(BaseModel):

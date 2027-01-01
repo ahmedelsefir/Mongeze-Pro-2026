@@ -7,7 +7,7 @@ import logging
 import os
 import re
 from contextlib import asynccontextmanager
-from typing import AsyncIterator
+from typing import Any, AsyncIterator
 
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
@@ -16,6 +16,7 @@ from telegram.ext import Application, CommandHandler, ContextTypes, MessageHandl
 
 from agent import MongezAgent, is_owner
 from email_triage import approve_and_send, format_outcomes, process_recent_emails
+from fr_kit import fr
 from tools import tool_remember
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -25,6 +26,11 @@ logger = logging.getLogger(__name__)
 class ChatRequest(BaseModel):
     prompt: str = Field(..., min_length=1, max_length=10_000)
     session_id: str | None = Field(default=None, max_length=256)
+
+
+@fr.reports("telegram.message.sent", summary="Telegram response sent")
+async def _send_telegram_reply(message: Any, text: str) -> Any:
+    return await message.reply_text(text)
 
 
 def _clean_telegram_reply(text: str) -> str:
@@ -57,6 +63,7 @@ def _build_telegram_application(token: str) -> Application:
 @asynccontextmanager
 async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     """Run polling on FastAPI's event loop and stop it cleanly on shutdown."""
+    fr.check_in()
     token = os.getenv("TELEGRAM_TOKEN")
     if not token:
         logger.warning("TELEGRAM_TOKEN is not configured; starting HTTP API without Telegram polling")
@@ -124,10 +131,10 @@ async def handle_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     session_id = str(chat.id if chat is not None else user.id if user is not None else "unknown")
     try:
         answer = await asyncio.to_thread(MongezAgent().respond, "أهلاً", session_id=session_id, is_owner=is_owner(update))
-        await message.reply_text(_clean_telegram_reply(answer))
+        await _send_telegram_reply(message, _clean_telegram_reply(answer))
     except Exception:
         logger.exception("Failed to handle /start for Telegram update %s", update.update_id)
-        await message.reply_text("حصلت مشكلة أثناء معالجة رسالتك. راجع سجل الخدمة لمعرفة السبب.")
+        await _send_telegram_reply(message, "حصلت مشكلة أثناء معالجة رسالتك. راجع سجل الخدمة لمعرفة السبب.")
 
 
 async def handle_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -136,14 +143,14 @@ async def handle_email(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if message is None:
         return
     if not is_owner(update):
-        await message.reply_text("الأمر ده متاح للمالك بس.")
+        await _send_telegram_reply(message, "الأمر ده متاح للمالك بس.")
         return
     try:
         outcomes = await asyncio.to_thread(process_recent_emails)
-        await message.reply_text(format_outcomes(outcomes))
+        await _send_telegram_reply(message, format_outcomes(outcomes))
     except Exception as error:
         logger.exception("Failed to triage email for Telegram update %s", update.update_id)
-        await message.reply_text(f"تعذر فحص البريد بأمان: {type(error).__name__}. راجع الإعدادات والسجل.")
+        await _send_telegram_reply(message, f"تعذر فحص البريد بأمان: {type(error).__name__}. راجع الإعدادات والسجل.")
 
 
 async def handle_email_reply(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -151,17 +158,17 @@ async def handle_email_reply(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if message is None:
         return
     if not is_owner(update):
-        await message.reply_text("الأمر ده متاح للمالك بس.")
+        await _send_telegram_reply(message, "الأمر ده متاح للمالك بس.")
         return
     if not context.args:
-        await message.reply_text("استخدم: /emailreply message-id للموافقة على مسودة معلّقة وإرسالها.")
+        await _send_telegram_reply(message, "استخدم: /emailreply message-id للموافقة على مسودة معلّقة وإرسالها.")
         return
     try:
         sent = await asyncio.to_thread(approve_and_send, " ".join(context.args))
-        await message.reply_text("تم إرسال الرد المعتمد." if sent else "لا توجد مسودة معلّقة بهذا المعرف، أو سبق إرسالها.")
+        await _send_telegram_reply(message, "تم إرسال الرد المعتمد." if sent else "لا توجد مسودة معلّقة بهذا المعرف، أو سبق إرسالها.")
     except Exception as error:
         logger.exception("Failed to send approved email reply for update %s", update.update_id)
-        await message.reply_text(f"تعذر إرسال الرد: {type(error).__name__}. لم يتم تأكيد الإرسال.")
+        await _send_telegram_reply(message, f"تعذر إرسال الرد: {type(error).__name__}. لم يتم تأكيد الإرسال.")
 
 
 async def handle_services(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -171,10 +178,10 @@ async def handle_services(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         return
     try:
         answer = await asyncio.to_thread(MongezAgent().respond, "الخدمات", session_id=str(update.effective_chat.id if update.effective_chat else update.effective_user.id), is_owner=is_owner(update))
-        await message.reply_text(_clean_telegram_reply(answer))
+        await _send_telegram_reply(message, _clean_telegram_reply(answer))
     except Exception:
         logger.exception("Failed to handle /services for Telegram update %s", update.update_id)
-        await message.reply_text("حصلت مشكلة أثناء عرض الخدمات. راجع سجل الخدمة لمعرفة السبب.")
+        await _send_telegram_reply(message, "حصلت مشكلة أثناء عرض الخدمات. راجع سجل الخدمة لمعرفة السبب.")
 
 
 async def reply_to_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -189,15 +196,15 @@ async def reply_to_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             fact = _requested_fact(message.text)
             if fact is not None:
                 if not fact:
-                    await message.reply_text("اكتب المعلومة بعد أمر الحفظ؛ لم يتم إدراج أي شيء.")
+                    await _send_telegram_reply(message, "اكتب المعلومة بعد أمر الحفظ؛ لم يتم إدراج أي شيء.")
                     return
-                await message.reply_text(_clean_telegram_reply(await asyncio.to_thread(tool_remember, fact)))
+                await _send_telegram_reply(message, _clean_telegram_reply(await asyncio.to_thread(tool_remember, fact)))
                 return
         answer = await asyncio.to_thread(MongezAgent().respond, message.text, session_id=session_id, is_owner=is_owner(update))
-        await message.reply_text(_clean_telegram_reply(answer))
+        await _send_telegram_reply(message, _clean_telegram_reply(answer))
     except Exception as error:
         logger.exception("Failed to process Telegram message (update_id=%s, session=%s)", update.update_id, session_id)
-        await message.reply_text(_clean_telegram_reply(f"تعذر تنفيذ الطلب. السبب: {type(error).__name__}: {error}"))
+        await _send_telegram_reply(message, _clean_telegram_reply(f"تعذر تنفيذ الطلب. السبب: {type(error).__name__}: {error}"))
 
 
 async def log_telegram_error(update: object, context: ContextTypes.DEFAULT_TYPE) -> None:

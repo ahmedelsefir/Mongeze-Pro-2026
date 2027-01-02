@@ -25,13 +25,15 @@ jobs:
 
       - name: Run targeted unit tests
         run: |
+          test_status=0
           for test_file in tests/test_endpoint_health.py tests/test_fr_kit_web_tools.py; do
             if [[ -f "$test_file" ]]; then
-              python -m unittest discover -s tests -p "$(basename "$test_file")"
+              python -m unittest discover -s tests -p "$(basename "$test_file")" || test_status=$?
             else
               echo "Skipping missing test file: $test_file"
             fi
           done
+          exit "$test_status"
 
       - name: Send Telegram notification
         if: ${{ always() && env.TELEGRAM_BOT_TOKEN != '' && env.TELEGRAM_CHAT_ID != '' }}

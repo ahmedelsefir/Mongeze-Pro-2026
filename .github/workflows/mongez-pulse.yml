@@ -1,0 +1,47 @@
+name: Mongez Pulse
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - master
+    paths:
+      - '**/*.py'
+
+jobs:
+  pulse:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v5
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Compile Python files
+        run: python -m compileall -q .
+
+      - name: Run targeted unit tests
+        run: |
+          for test_file in tests/test_endpoint_health.py tests/test_fr_kit_web_tools.py; do
+            if [[ -f "$test_file" ]]; then
+              python -m unittest discover -s tests -p "$(basename "$test_file")"
+            else
+              echo "Skipping missing test file: $test_file"
+            fi
+          done
+
+      - name: Send Telegram notification
+        if: ${{ always() && env.TELEGRAM_BOT_TOKEN != '' && env.TELEGRAM_CHAT_ID != '' }}
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          STATUS: ${{ job.status }}
+        run: |
+          message="Mongez Pulse | branch: ${GITHUB_REF_NAME} | status: ${STATUS} | commit: ${GITHUB_SHA}"
+          curl --fail --silent --show-error --request POST \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=${message}" \
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage"

@@ -36,6 +36,7 @@ from tools import (
     diagnose_repo_health,
     draft_copilot_task,
     search_verified_facts,
+    diagnose_traceback_plan,
 )
 
 logger = logging.getLogger(__name__)
@@ -197,6 +198,7 @@ def _task_tools() -> list[dict[str, Any]]:
         {"type": "function", "function": {"name": "remember", "description": "احفظ المعلومة فقط إذا طلب المالك صراحةً حفظها أو تذكرها؛ لا تحفظ محتوى الرسائل العادية.", "parameters": {"type": "object", "properties": {"fact": {"type": "string"}}, "required": ["fact"], "additionalProperties": False}}},
         {"type": "function", "function": {"name": "search_memory", "description": "اعرض أو ابحث في الحقائق التي طلب المالك حفظها في الذاكرة.", "parameters": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"], "additionalProperties": False}}},
         {"type": "function", "function": {"name": "search_verified_facts", "description": "ابحث للمالك فقط في الحقائق الموثقة المحفوظة، بكلمة مفتاحية قصيرة؛ قراءة فقط مع حد أقصى لطول البحث والنتائج.", "parameters": {"type": "object", "properties": {"keyword": {"type": "string", "minLength": 1, "maxLength": 100}}, "required": ["keyword"], "additionalProperties": False}}},
+        {"type": "function", "function": {"name": "diagnose_traceback_plan", "description": "جهّز خطة تشخيص محدودة من مقتطف traceback وتلميح ملف اختياري. الأداة للمالك فقط، للقراءة فقط، ولا تشغّل أوامر أو تتصل بالشبكة.", "parameters": {"type": "object", "properties": {"error_snippet": {"type": "string", "minLength": 1, "maxLength": 1600}, "file_hint": {"type": "string", "maxLength": 180}}, "required": ["error_snippet"], "additionalProperties": False}}},
         {"type": "function", "function": {"name": "check_important_emails", "description": "افحص الرسائل المهمة الحديثة المقروءة وغير المقروءة التي لم يُردّ عليها، وأرجع الملخصات ومسودات الردود للموافقة.", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}},
         {"type": "function", "function": {"name": "search_recent_emails", "description": "ابحث في رسائل البريد الحديثة المقروءة وغير المقروءة حسب المرسل أو الموضوع، ثم اعرض الملخص ومسودة الرد أو حالة الرد السابق. الرسائل المقروءة تتطلب موافقة صريحة قبل الإرسال؛ الرد الآلي يخص الرسائل غير المقروءة فقط.", "parameters": {"type": "object", "properties": {"sender": {"type": "string", "description": "اسم المرسل أو بريده، اختياري"}, "subject": {"type": "string", "description": "نص من موضوع الرسالة، اختياري"}, "days": {"type": "integer", "minimum": 1, "maximum": 365, "description": "عدد الأيام الحديثة للبحث، الافتراضي 30"}}, "additionalProperties": False}}},
         {"type": "function", "function": {"name": "approve_and_send_email_reply", "description": "أرسل مسودة الرد المحفوظة والمنظّمة لرسالة مهمة بعد موافقة المالك بتحديد message_id.", "parameters": {"type": "object", "properties": {"message_id": {"type": "string"}}, "required": ["message_id"], "additionalProperties": False}}},
@@ -306,6 +308,7 @@ def _execute_tool(
         "remember",
         "search_memory",
         "search_verified_facts",
+        "diagnose_traceback_plan",
         "check_important_emails",
         "search_recent_emails",
         "approve_and_send_email_reply",
@@ -334,6 +337,11 @@ def _execute_tool(
         )
     if name == "search_verified_facts":
         return search_verified_facts(str(args.get("keyword", "")))
+    if name == "diagnose_traceback_plan":
+        return diagnose_traceback_plan(
+            str(args.get("error_snippet", "")),
+            str(args.get("file_hint", "")),
+        )
     if name == "create_order":
         try:
             order = OrderPayload(

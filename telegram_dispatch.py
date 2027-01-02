@@ -16,6 +16,10 @@ _MAX_PROMPT_CHARS = 1000
 _MAX_TELEGRAM_MESSAGE_UTF16_UNITS = 3500
 
 
+class _MissingConfigurationError(RuntimeError):
+    pass
+
+
 @contextmanager
 def _gemini_only_environment(api_key: str) -> Iterator[None]:
     """Isolate generation from all inherited provider configuration."""
@@ -38,11 +42,21 @@ async def dispatch_prompt(prompt: str) -> None:
     """Generate and send one public-context response without starting polling."""
     token = os.getenv("TELEGRAM_TOKEN", "").strip()
     chat_id = os.getenv("OWNER_TELEGRAM_IDS", "").split(",", 1)[0].strip()
-    if not token or not chat_id:
-        raise RuntimeError("Telegram bot credentials are not configured.")
     gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
-    if not gemini_api_key:
-        raise RuntimeError("GEMINI_API_KEY is not configured.")
+    missing_variables = [
+        name
+        for name, value in (
+            ("TELEGRAM_TOKEN", token),
+            ("OWNER_TELEGRAM_IDS", chat_id),
+            ("GEMINI_API_KEY", gemini_api_key),
+        )
+        if not value
+    ]
+    if missing_variables:
+        print("\n".join(missing_variables), file=sys.stderr)
+        raise _MissingConfigurationError(
+            "Required credentials are missing: " + ", ".join(missing_variables)
+        )
 
     clean_prompt = (prompt or "").strip()
     if not clean_prompt:
@@ -69,6 +83,8 @@ def main() -> int:
     """Dispatch one workflow-provided prompt and never print credential values."""
     try:
         asyncio.run(dispatch_prompt(os.getenv("DISPATCH_PROMPT", "")))
+    except _MissingConfigurationError:
+        return 1
     except Exception as error:
         print(
             f"Mongez Telegram dispatch failed ({type(error).__name__}); check the workflow configuration.",

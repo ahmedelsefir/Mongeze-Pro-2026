@@ -121,6 +121,34 @@ class LLMRetryAndToolTests(unittest.TestCase):
         diagnose.assert_called_once_with()
         report.assert_not_called()
 
+    def test_draft_copilot_task_is_public_and_dispatched_without_owner_access(self):
+        specs = {item["function"]["name"]: item["function"] for item in llm_brain._public_tools()}
+        self.assertEqual(specs["draft_copilot_task"]["parameters"], {
+            "type": "object",
+            "properties": {
+                "title": {"type": "string", "minLength": 1, "maxLength": 120},
+                "target_area": {"type": "string", "minLength": 1, "maxLength": 160},
+                "error_summary": {"type": "string", "minLength": 1, "maxLength": 500},
+            },
+            "required": ["title", "target_area", "error_summary"],
+            "additionalProperties": False,
+        })
+        self.assertIn("لا تتصل بالشبكة", specs["draft_copilot_task"]["description"])
+
+        with (
+            patch("llm_brain.draft_copilot_task", return_value="scoped prompt") as draft,
+            patch("llm_brain.fr.log_action") as report,
+        ):
+            result = llm_brain._execute_tool(
+                "draft_copilot_task",
+                {"title": "Fix login", "target_area": "auth.py", "error_summary": "HTTP 500"},
+                False,
+            )
+
+        self.assertEqual(result, "scoped prompt")
+        draft.assert_called_once_with("Fix login", "auth.py", "HTTP 500")
+        report.assert_not_called()
+
     def test_web_tool_selection_instructions_are_explicit(self):
         prompt = llm_brain.build_system_prompt([], is_owner=False)
         specs = {item["function"]["name"]: item["function"] for item in llm_brain._public_tools()}

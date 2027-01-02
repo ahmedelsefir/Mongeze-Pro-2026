@@ -32,6 +32,9 @@ REMINDERS_PATH = BASE_DIR / "reminders.jsonl"
 _GITHUB_REPOSITORY = "ahmedelsefir/Mongeze-Pro-2026"
 _GITHUB_API_BASE = f"https://api.github.com/repos/{_GITHUB_REPOSITORY}"
 _MAX_REPO_OUTPUT_CHARS = 6000
+_MAX_DIAGNOSTIC_WORKFLOW_BYTES = 16_000
+_MAX_DIAGNOSTIC_TEST_FILES = 500
+_MAX_DIAGNOSTIC_TEST_ENTRIES = 2_000
 _WEB_TIMEOUT_SECONDS = 5
 _WEB_RESPONSE_BYTES = 128_000
 _WEB_TEXT_CHARS = 4000
@@ -226,6 +229,73 @@ def check_endpoint_health(url: str, timeout: float = 5.0) -> str:
         pass
     elapsed_ms = round((time.monotonic() - started_at) * 1000)
     return f"status_code={status_code} elapsed_ms={elapsed_ms} label={label}"
+
+
+def diagnose_repo_health() -> str:
+    """Report bounded local workflow and test-file metadata without running code."""
+    repo_root = BASE_DIR.resolve()
+    workflow_path = repo_root / ".github" / "workflows" / "mongez-pulse.yml"
+    workflow_present = workflow_path.is_file() and workflow_path.resolve().is_relative_to(repo_root)
+    workflow_truncated = False
+    triggers: list[str] = []
+
+    if workflow_present:
+        with workflow_path.open("rb") as workflow_file:
+            workflow_bytes = workflow_file.read(_MAX_DIAGNOSTIC_WORKFLOW_BYTES + 1)
+        workflow_truncated = len(workflow_bytes) > _MAX_DIAGNOSTIC_WORKFLOW_BYTES
+        workflow_text = workflow_bytes[:_MAX_DIAGNOSTIC_WORKFLOW_BYTES].decode("utf-8", errors="replace")
+        lines = workflow_text.splitlines()
+        for index, line in enumerate(lines):
+            if line.split("#", 1)[0].rstrip() != "on:" and not line.startswith("on: "):
+                continue
+            inline_value = line[3:].split("#", 1)[0].strip()
+            if inline_value:
+                value = inline_value.strip("[]{} ")
+                triggers.extend(
+                    item.strip().split(":", 1)[0].strip("'\" ")
+                    for item in value.split(",")
+                    if item.strip()
+                )
+                break
+            for trigger_line in lines[index + 1:]:
+                if trigger_line and not trigger_line[0].isspace():
+                    break
+                if trigger_line.startswith("  ") and not trigger_line.startswith("    "):
+                    trigger = trigger_line.strip().split(":", 1)[0].strip("'\" ")
+                    if trigger:
+                        triggers.append(trigger)
+            break
+
+    tests_path = repo_root / "tests"
+    tests_present = tests_path.is_dir() and tests_path.resolve().is_relative_to(repo_root)
+    test_file_count = 0
+    test_file_count_capped = False
+    if tests_present:
+        for entry_index, entry in enumerate(tests_path.iterdir()):
+            if entry_index >= _MAX_DIAGNOSTIC_TEST_ENTRIES:
+                test_file_count_capped = True
+                break
+            if entry.is_file() and entry.name.startswith("test_") and entry.suffix == ".py":
+                test_file_count += 1
+                if test_file_count >= _MAX_DIAGNOSTIC_TEST_FILES:
+                    test_file_count_capped = True
+                    break
+
+    return json.dumps(
+        {
+            "workflow": {
+                "present": workflow_present,
+                "triggers": list(dict.fromkeys(triggers)),
+                "metadata_truncated": workflow_truncated,
+            },
+            "tests": {
+                "directory_present": tests_present,
+                "test_file_count": test_file_count,
+                "count_capped": test_file_count_capped,
+            },
+        },
+        ensure_ascii=False,
+    )
 
 
 class ClientOrderSchema(BaseModel):

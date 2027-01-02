@@ -33,6 +33,7 @@ from tools import (
     tool_web_search,
     tool_fetch_page,
     check_endpoint_health,
+    diagnose_repo_health,
 )
 
 logger = logging.getLogger(__name__)
@@ -206,6 +207,7 @@ def _public_tools() -> list[dict[str, Any]]:
         {"type": "function", "function": {"name": "web_search", "description": "ابحث عن حقائق عامة تحتاج إلى مصادر حديثة؛ أعد النتائج من الويب فقط ولا تخترع روابط أو حقائق. استخدم fetch_page لاحقاً للرابط الذي عادت به هذه الأداة أو لرابط عام ذكره المستخدم صراحةً.", "parameters": {"type": "object", "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 300}}, "required": ["query"], "additionalProperties": False}}},
         {"type": "function", "function": {"name": "fetch_page", "description": "اجلب فقط رابطاً عاماً وآمناً من نتائج web_search أو من رابط عادي ذكره المستخدم صراحةً؛ لا تخترع URL ولا تجلب localhost أو private/local/IP أو عناوين الشبكة الداخلية والخدمات الوصفية.", "parameters": {"type": "object", "properties": {"url": {"type": "string", "minLength": 1, "maxLength": 2000}}, "required": ["url"], "additionalProperties": False}}},
         {"type": "function", "function": {"name": "check_endpoint_health", "description": "الأداة المفضلة لفحص حالة موقع أو خدمة عامة ورمز HTTP بمهلة قصيرة؛ لا تستخدمها لجلب حقائق أو محتوى المقالات. لا تمرر إلا عنواناً عاماً بعيداً عن localhost والعناوين المحلية والخاصة.", "parameters": {"type": "object", "properties": {"url": {"type": "string", "minLength": 1, "maxLength": 2000}, "timeout": {"type": "number", "minimum": 0.1, "maximum": 5.0}}, "required": ["url"], "additionalProperties": False}}},
+        {"type": "function", "function": {"name": "diagnose_repo_health", "description": "افحص بيانات وصفية محلية محدودة للقراءة فقط عن وجود workflow ونوع محفزاته وعدد ملفات الاختبار؛ لا تشغّل أوامر أو اختبارات ولا تتصل بالشبكة.", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}},
         {"type": "function", "function": {"name": "get_services", "description": "اعرض الخدمات المتاحة للعملاء.", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}},
         {"type": "function", "function": {"name": "create_order", "description": "سجل طلب خدمة بعد توفر اسم العميل والمنطقة والخدمة.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "minLength": 1}, "area": {"type": "string", "minLength": 1}, "service": {"type": "string", "minLength": 1}}, "required": ["name", "area", "service"], "additionalProperties": False}}},
     ]
@@ -317,6 +319,8 @@ def _execute_tool(
         return tool_fetch_page(str(args.get("url", "")))
     if name == "check_endpoint_health":
         return check_endpoint_health(str(args.get("url", "")), args.get("timeout", 5.0))
+    if name == "diagnose_repo_health":
+        return diagnose_repo_health()
     if name == "create_order":
         try:
             order = OrderPayload(

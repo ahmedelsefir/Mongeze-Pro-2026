@@ -102,6 +102,25 @@ class LLMRetryAndToolTests(unittest.TestCase):
         fetch.assert_called_once_with("https://example.com")
         health.assert_called_once_with("https://example.com", 5.0)
 
+    def test_diagnose_repo_health_is_public_and_dispatched_without_owner_access(self):
+        specs = {item["function"]["name"]: item["function"] for item in llm_brain._public_tools()}
+        self.assertEqual(specs["diagnose_repo_health"]["parameters"], {
+            "type": "object",
+            "properties": {},
+            "additionalProperties": False,
+        })
+        self.assertIn("للقراءة فقط", specs["diagnose_repo_health"]["description"])
+
+        with (
+            patch("llm_brain.diagnose_repo_health", return_value='{"tests":{"test_file_count":2}}') as diagnose,
+            patch("llm_brain.fr.log_action") as report,
+        ):
+            result = llm_brain._execute_tool("diagnose_repo_health", {}, False)
+
+        self.assertEqual(result, '{"tests":{"test_file_count":2}}')
+        diagnose.assert_called_once_with()
+        report.assert_not_called()
+
     def test_web_tool_selection_instructions_are_explicit(self):
         prompt = llm_brain.build_system_prompt([], is_owner=False)
         specs = {item["function"]["name"]: item["function"] for item in llm_brain._public_tools()}

@@ -102,6 +102,62 @@ class LLMRetryAndToolTests(unittest.TestCase):
         fetch.assert_called_once_with("https://example.com")
         health.assert_called_once_with("https://example.com", 5.0)
 
+    def test_web_tool_selection_instructions_are_explicit(self):
+        prompt = llm_brain.build_system_prompt([], is_owner=False)
+        specs = {item["function"]["name"]: item["function"] for item in llm_brain._public_tools()}
+
+        self.assertIn("check_endpoint_health", prompt)
+        self.assertIn("فحص حالة", prompt)
+        self.assertIn("web_search", prompt)
+        self.assertIn("fetch_page", prompt)
+        self.assertIn("لا تخترع رابطاً", prompt)
+        self.assertIn("localhost", prompt)
+        self.assertIn("IP خاصة", prompt)
+
+        self.assertIn("الأداة المفضلة", specs["check_endpoint_health"]["description"])
+        self.assertIn("حقائق عامة تحتاج إلى مصادر", specs["web_search"]["description"])
+        self.assertIn("لا تخترع URL", specs["fetch_page"]["description"])
+
+    @patch("llm_brain._provider_config", return_value=("https://llm.example/v1", "key", "model"))
+    @patch("llm_brain._chat_completion_with_fallback")
+    def test_status_and_fact_requests_dispatch_bounded_web_tools(self, chat, _provider):
+        status_call = {
+            "id": "status-1",
+            "type": "function",
+            "function": {"name": "check_endpoint_health", "arguments": '{"url":"https://example.com/health"}'},
+        }
+        fact_call = {
+            "id": "fact-1",
+            "type": "function",
+            "function": {"name": "web_search", "arguments": '{"query":"public information"}'},
+        }
+        chat.side_effect = [
+            ({"tool_calls": [status_call]}, "model"),
+            ({"content": "The endpoint is healthy."}, "model"),
+            ({"tool_calls": [fact_call]}, "model"),
+            ({"content": "Search results found."}, "model"),
+        ]
+
+        with (
+            patch("llm_brain.check_endpoint_health", return_value="status_code=200") as health,
+            patch("llm_brain.tool_web_search", return_value="Source: https://example.com/page") as search,
+        ):
+            status_reply = llm_brain.respond_with_llm(
+                "هل example.com يعمل؟",
+                is_owner=False,
+                session_id="status-tool-test",
+            )
+            fact_reply = llm_brain.respond_with_llm(
+                "ابحث عن معلومة عامة موثوقة",
+                is_owner=False,
+                session_id="fact-tool-test",
+            )
+
+        self.assertEqual(status_reply, "The endpoint is healthy.")
+        self.assertEqual(fact_reply, "Search results found.")
+        health.assert_called_once_with("https://example.com/health", 5.0)
+        search.assert_called_once_with("public information")
+
     @patch("llm_brain.fr.log_action")
     @patch("llm_brain._supabase_request")
     def test_only_confirmed_agent_task_writes_are_reported(self, request, report):

@@ -66,36 +66,6 @@ class TelegramDispatchTests(unittest.TestCase):
                 )
             bot.assert_not_called()
 
-    def test_accepts_legacy_telegram_token_and_owner_chat_id(self):
-        sent_messages = []
-
-        class FakeBot:
-            def __init__(self, token):
-                self.token = token
-
-            async def __aenter__(self):
-                return self
-
-            async def __aexit__(self, *_args):
-                return False
-
-            async def send_message(self, *, chat_id, text):
-                sent_messages.append((self.token, chat_id, text))
-
-        with (
-            patch.dict(
-                os.environ,
-                {"TELEGRAM_TOKEN": "legacy-token", "OWNER_TELEGRAM_IDS": "12345,67890"},
-                clear=True,
-            ),
-            patch("telegram_dispatch.Bot", FakeBot),
-            patch("telegram_dispatch.MongezAgent") as agent,
-        ):
-            agent.return_value.respond.return_value = "Legacy response"
-            asyncio.run(telegram_dispatch.dispatch_prompt("hello"))
-
-        self.assertEqual(sent_messages, [("legacy-token", "12345", "Legacy response")])
-
     def test_caps_response_to_telegram_message_limit(self):
         sent_messages = []
 

@@ -21,14 +21,8 @@ def _bound_telegram_message(text: str) -> str:
 
 async def dispatch_prompt(prompt: str) -> None:
     """Generate and send one public-context response without starting polling."""
-    token = (
-        os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-        or os.getenv("TELEGRAM_TOKEN", "").strip()
-    )
-    chat_id = (
-        os.getenv("TELEGRAM_CHAT_ID", "").strip()
-        or os.getenv("OWNER_TELEGRAM_IDS", "").split(",", 1)[0].strip()
-    )
+    token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat_id:
         raise RuntimeError("Telegram bot credentials are not configured.")
 

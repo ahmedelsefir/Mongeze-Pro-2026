@@ -174,6 +174,35 @@ class LLMRetryAndToolTests(unittest.TestCase):
         self.assertEqual(allowed, "verified results")
         search.assert_called_once_with("service area")
 
+    def test_diagnose_traceback_plan_is_owner_only_and_dispatched(self):
+        specs = {item["function"]["name"]: item["function"] for item in llm_brain._task_tools()}
+        self.assertEqual(specs["diagnose_traceback_plan"]["parameters"], {
+            "type": "object",
+            "properties": {
+                "error_snippet": {"type": "string", "minLength": 1, "maxLength": 1600},
+                "file_hint": {"type": "string", "maxLength": 180},
+            },
+            "required": ["error_snippet"],
+            "additionalProperties": False,
+        })
+        self.assertIn("لا تشغّل أوامر", specs["diagnose_traceback_plan"]["description"])
+
+        with patch("llm_brain.diagnose_traceback_plan", return_value='{"root_cause_hypothesis":"test"}') as diagnose:
+            denied = llm_brain._execute_tool(
+                "diagnose_traceback_plan",
+                {"error_snippet": "KeyError: 'id'"},
+                False,
+            )
+            allowed = llm_brain._execute_tool(
+                "diagnose_traceback_plan",
+                {"error_snippet": "KeyError: 'id'", "file_hint": "src/app.py"},
+                True,
+            )
+
+        self.assertIn("للمالك فقط", denied)
+        self.assertEqual(allowed, '{"root_cause_hypothesis":"test"}')
+        diagnose.assert_called_once_with("KeyError: 'id'", "src/app.py")
+
     def test_web_tool_selection_instructions_are_explicit(self):
         prompt = llm_brain.build_system_prompt([], is_owner=False)
         specs = {item["function"]["name"]: item["function"] for item in llm_brain._public_tools()}

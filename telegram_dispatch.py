@@ -17,24 +17,16 @@ _MAX_TELEGRAM_MESSAGE_UTF16_UNITS = 3500
 
 
 @contextmanager
-def _gemini_only_environment() -> Iterator[None]:
-    """Prevent shared LLM configuration from routing dispatch to another provider."""
-    removed = ("LLM_API_KEY", "OPENROUTER_API_KEY", "GROQ_API_KEY")
-    original = {name: os.environ.get(name) for name in (*removed, "LLM_PROVIDER")}
-    os.environ["LLM_PROVIDER"] = "gemini"
-    for name in removed:
-        os.environ.pop(name, None)
+def _gemini_only_environment(api_key: str) -> Iterator[None]:
+    """Isolate generation from all inherited provider configuration."""
+    original = os.environ.copy()
+    os.environ.clear()
+    os.environ["GEMINI_API_KEY"] = api_key
     try:
         yield
     finally:
-        for name in removed:
-            os.environ.pop(name, None)
-            if original[name] is not None:
-                os.environ[name] = original[name]
-        if original["LLM_PROVIDER"] is None:
-            os.environ.pop("LLM_PROVIDER", None)
-        else:
-            os.environ["LLM_PROVIDER"] = original["LLM_PROVIDER"]
+        os.environ.clear()
+        os.environ.update(original)
 
 
 def _bound_telegram_message(text: str) -> str:
@@ -44,17 +36,12 @@ def _bound_telegram_message(text: str) -> str:
 
 async def dispatch_prompt(prompt: str) -> None:
     """Generate and send one public-context response without starting polling."""
-    token = (
-        os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
-        or os.getenv("TELEGRAM_TOKEN", "").strip()
-    )
-    chat_id = (
-        os.getenv("TELEGRAM_CHAT_ID", "").strip()
-        or os.getenv("OWNER_TELEGRAM_IDS", "").split(",", 1)[0].strip()
-    )
+    token = os.getenv("TELEGRAM_TOKEN", "").strip()
+    chat_id = os.getenv("OWNER_TELEGRAM_IDS", "").split(",", 1)[0].strip()
     if not token or not chat_id:
         raise RuntimeError("Telegram bot credentials are not configured.")
-    if not os.getenv("GEMINI_API_KEY", "").strip():
+    gemini_api_key = os.getenv("GEMINI_API_KEY", "").strip()
+    if not gemini_api_key:
         raise RuntimeError("GEMINI_API_KEY is not configured.")
 
     clean_prompt = (prompt or "").strip()
@@ -63,10 +50,11 @@ async def dispatch_prompt(prompt: str) -> None:
     if len(clean_prompt) > _MAX_PROMPT_CHARS:
         raise ValueError(f"Prompt exceeds the {_MAX_PROMPT_CHARS}-character limit.")
 
-    with _gemini_only_environment():
+    session_id = os.getenv("GITHUB_RUN_ID", "telegram-dispatch")
+    with _gemini_only_environment(gemini_api_key):
         response = MongezAgent().respond(
             clean_prompt,
-            session_id=os.getenv("GITHUB_RUN_ID", "telegram-dispatch"),
+            session_id=session_id,
             is_owner=False,
         )
     message = _bound_telegram_message(response.strip())

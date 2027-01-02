@@ -3,12 +3,33 @@ import contextlib
 import io
 import os
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import telegram_dispatch
 
 
 class TelegramDispatchTests(unittest.TestCase):
+    def test_dispatch_and_workflow_do_not_reference_legacy_provider_settings(self):
+        repository_root = Path(__file__).resolve().parents[1]
+        implementation = (repository_root / "telegram_dispatch.py").read_text()
+        workflow = (
+            repository_root / ".github/workflows/telegram-dispatch.yml"
+        ).read_text()
+
+        for name in (
+            "OPENROUTER_API_KEY",
+            "LLM_API_KEY",
+            "LLM_BASE_URL",
+            "LLM_MODEL",
+            "LLM_PROVIDER",
+            "TELEGRAM_BOT_TOKEN",
+            "TELEGRAM_CHAT_ID",
+        ):
+            with self.subTest(name=name):
+                self.assertNotIn(name, implementation)
+                self.assertNotIn(name, workflow)
+
     def test_dispatches_one_response_without_polling(self):
         sent_messages = []
         created_bots = []
@@ -30,8 +51,8 @@ class TelegramDispatchTests(unittest.TestCase):
             patch.dict(
                 os.environ,
                 {
-                    "TELEGRAM_BOT_TOKEN": "test-token",
-                    "TELEGRAM_CHAT_ID": "12345",
+                    "TELEGRAM_TOKEN": "test-token",
+                    "OWNER_TELEGRAM_IDS": "12345",
                     "GITHUB_RUN_ID": "run-123",
                     "GEMINI_API_KEY": "gemini-key",
                 },
@@ -61,8 +82,8 @@ class TelegramDispatchTests(unittest.TestCase):
             patch.dict(
                 os.environ,
                 {
-                    "TELEGRAM_BOT_TOKEN": "token",
-                    "TELEGRAM_CHAT_ID": "123",
+                    "TELEGRAM_TOKEN": "token",
+                    "OWNER_TELEGRAM_IDS": "123",
                     "GEMINI_API_KEY": "gemini-key",
                 },
                 clear=True,
@@ -129,8 +150,8 @@ class TelegramDispatchTests(unittest.TestCase):
             patch.dict(
                 os.environ,
                 {
-                    "TELEGRAM_BOT_TOKEN": "token",
-                    "TELEGRAM_CHAT_ID": "123",
+                    "TELEGRAM_TOKEN": "token",
+                    "OWNER_TELEGRAM_IDS": "123",
                     "GEMINI_API_KEY": "gemini-key",
                 },
                 clear=True,
@@ -146,16 +167,17 @@ class TelegramDispatchTests(unittest.TestCase):
             telegram_dispatch._MAX_TELEGRAM_MESSAGE_UTF16_UNITS,
         )
 
-    def test_dispatch_forces_gemini_and_restores_other_provider_settings(self):
+    def test_dispatch_ignores_non_gemini_settings_and_requires_gemini_key(self):
         settings_seen_by_agent = {}
         environment = {
-            "TELEGRAM_BOT_TOKEN": "token",
-            "TELEGRAM_CHAT_ID": "123",
+            "TELEGRAM_TOKEN": "token",
+            "OWNER_TELEGRAM_IDS": "123",
             "GEMINI_API_KEY": "gemini-key",
             "LLM_PROVIDER": "openrouter",
             "LLM_API_KEY": "legacy-router-key",
             "OPENROUTER_API_KEY": "router-key",
-            "GROQ_API_KEY": "groq-key",
+            "LLM_BASE_URL": "https://example.invalid/v1",
+            "LLM_MODEL": "remote-model",
         }
 
         class FakeBot:
@@ -183,20 +205,35 @@ class TelegramDispatchTests(unittest.TestCase):
             agent.return_value.respond.side_effect = respond
             asyncio.run(telegram_dispatch.dispatch_prompt("hello"))
 
-            self.assertEqual(os.environ["LLM_PROVIDER"], "openrouter")
-            self.assertEqual(os.environ["OPENROUTER_API_KEY"], "router-key")
+            self.assertEqual(os.environ, environment)
 
-        self.assertEqual(settings_seen_by_agent["LLM_PROVIDER"], "gemini")
         self.assertEqual(settings_seen_by_agent["GEMINI_API_KEY"], "gemini-key")
-        self.assertNotIn("LLM_API_KEY", settings_seen_by_agent)
-        self.assertNotIn("OPENROUTER_API_KEY", settings_seen_by_agent)
-        self.assertNotIn("GROQ_API_KEY", settings_seen_by_agent)
+        for name in (
+            "LLM_PROVIDER",
+            "LLM_API_KEY",
+            "OPENROUTER_API_KEY",
+            "LLM_BASE_URL",
+            "LLM_MODEL",
+        ):
+            self.assertNotIn(name, settings_seen_by_agent)
+
+        environment.pop("GEMINI_API_KEY")
+        with (
+            patch.dict(os.environ, environment, clear=True),
+            patch("telegram_dispatch.Bot") as bot,
+            patch("telegram_dispatch.MongezAgent") as agent,
+        ):
+            with self.assertRaisesRegex(RuntimeError, "GEMINI_API_KEY"):
+                asyncio.run(telegram_dispatch.dispatch_prompt("hello"))
+
+        bot.assert_not_called()
+        agent.assert_not_called()
 
     def test_requires_gemini_api_key(self):
         with (
             patch.dict(
                 os.environ,
-                {"TELEGRAM_BOT_TOKEN": "token", "TELEGRAM_CHAT_ID": "123"},
+                {"TELEGRAM_TOKEN": "token", "OWNER_TELEGRAM_IDS": "123"},
                 clear=True,
             ),
             patch("telegram_dispatch.Bot") as bot,
@@ -212,7 +249,7 @@ class TelegramDispatchTests(unittest.TestCase):
         with (
             patch.dict(
                 os.environ,
-                {"DISPATCH_PROMPT": "hello", "TELEGRAM_BOT_TOKEN": "top-secret-token"},
+                {"DISPATCH_PROMPT": "hello", "TELEGRAM_TOKEN": "top-secret-token"},
                 clear=True,
             ),
             patch("telegram_dispatch.dispatch_prompt", side_effect=RuntimeError("top-secret-token")),

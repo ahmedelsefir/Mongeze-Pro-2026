@@ -73,7 +73,11 @@ class TelegramDispatchTests(unittest.TestCase):
         self.assertEqual(sent_messages, [("12345", "Mongez response")])
 
     def test_rejects_missing_secrets_and_out_of_bounds_prompt(self):
-        with patch.dict(os.environ, {}, clear=True), patch("telegram_dispatch.Bot") as bot:
+        with (
+            patch.dict(os.environ, {}, clear=True),
+            patch("telegram_dispatch.Bot") as bot,
+            contextlib.redirect_stderr(io.StringIO()),
+        ):
             with self.assertRaisesRegex(RuntimeError, "credentials"):
                 asyncio.run(telegram_dispatch.dispatch_prompt("hello"))
             bot.assert_not_called()
@@ -95,6 +99,56 @@ class TelegramDispatchTests(unittest.TestCase):
                     telegram_dispatch.dispatch_prompt("x" * (telegram_dispatch._MAX_PROMPT_CHARS + 1))
                 )
             bot.assert_not_called()
+
+    def test_logs_only_missing_configuration_variable_names(self):
+        configured_values = {
+            "TELEGRAM_TOKEN": "private-telegram-token",
+            "OWNER_TELEGRAM_IDS": "private-chat-id",
+            "GEMINI_API_KEY": "private-gemini-key",
+        }
+        missing_cases = (
+            ("TELEGRAM_TOKEN",),
+            ("OWNER_TELEGRAM_IDS",),
+            ("GEMINI_API_KEY",),
+            ("TELEGRAM_TOKEN", "OWNER_TELEGRAM_IDS", "GEMINI_API_KEY"),
+        )
+
+        for missing in missing_cases:
+            with self.subTest(missing=missing):
+                environment = {
+                    name: value
+                    for name, value in configured_values.items()
+                    if name not in missing
+                }
+                with (
+                    patch.dict(os.environ, environment, clear=True),
+                    patch("telegram_dispatch.Bot") as bot,
+                    contextlib.redirect_stderr(io.StringIO()) as stderr,
+                ):
+                    with self.assertRaisesRegex(RuntimeError, "credentials"):
+                        asyncio.run(telegram_dispatch.dispatch_prompt("hello"))
+
+                self.assertEqual(stderr.getvalue(), "".join(f"{name}\n" for name in missing))
+                for value in configured_values.values():
+                    self.assertNotIn(value, stderr.getvalue())
+                bot.assert_not_called()
+
+    def test_main_does_not_add_a_generic_message_for_missing_configuration(self):
+        with (
+            patch.dict(
+                os.environ,
+                {"DISPATCH_PROMPT": "hello", "TELEGRAM_TOKEN": "private-token"},
+                clear=True,
+            ),
+            patch("telegram_dispatch.Bot") as bot,
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
+        ):
+            result = telegram_dispatch.main()
+
+        self.assertEqual(result, 1)
+        self.assertEqual(stderr.getvalue(), "OWNER_TELEGRAM_IDS\nGEMINI_API_KEY\n")
+        self.assertNotIn("private-token", stderr.getvalue())
+        bot.assert_not_called()
 
     def test_accepts_legacy_telegram_token_and_owner_chat_id(self):
         sent_messages = []
@@ -222,6 +276,7 @@ class TelegramDispatchTests(unittest.TestCase):
             patch.dict(os.environ, environment, clear=True),
             patch("telegram_dispatch.Bot") as bot,
             patch("telegram_dispatch.MongezAgent") as agent,
+            contextlib.redirect_stderr(io.StringIO()),
         ):
             with self.assertRaisesRegex(RuntimeError, "GEMINI_API_KEY"):
                 asyncio.run(telegram_dispatch.dispatch_prompt("hello"))
@@ -238,10 +293,12 @@ class TelegramDispatchTests(unittest.TestCase):
             ),
             patch("telegram_dispatch.Bot") as bot,
             patch("telegram_dispatch.MongezAgent") as agent,
+            contextlib.redirect_stderr(io.StringIO()) as stderr,
         ):
             with self.assertRaisesRegex(RuntimeError, "GEMINI_API_KEY"):
                 asyncio.run(telegram_dispatch.dispatch_prompt("hello"))
 
+        self.assertEqual(stderr.getvalue(), "GEMINI_API_KEY\n")
         bot.assert_not_called()
         agent.assert_not_called()
 

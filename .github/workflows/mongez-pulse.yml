@@ -11,6 +11,7 @@ on:
 jobs:
   pulse:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Check out repository
         uses: actions/checkout@v5
@@ -46,7 +47,10 @@ jobs:
           STATUS: ${{ job.status }}
         run: |
           message="Mongez Pulse | branch: ${GITHUB_REF_NAME} | status: ${STATUS} | commit: ${GITHUB_SHA}"
-          curl --fail --silent --show-error --request POST \
+          if ! curl --fail --silent --connect-timeout 10 --max-time 20 --output /dev/null --request POST \
             --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
             --data-urlencode "text=${message}" \
-            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage"
+            "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage"; then
+            echo "::error::Telegram notification failed; response details were suppressed."
+            exit 1
+          fi

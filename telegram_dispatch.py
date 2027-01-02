@@ -14,13 +14,27 @@ from agent import MongezAgent
 
 _MAX_PROMPT_CHARS = 1000
 _MAX_TELEGRAM_MESSAGE_UTF16_UNITS = 3500
+_APP_CONFIG_ENV_VARS = (
+    "EXTERNAL_SUPABASE_URL",
+    "EXTERNAL_SUPABASE_ANON_KEY",
+    "SUPABASE_URL",
+    "SUPABASE_ANON_KEY",
+    "SUPABASE_SERVICE_ROLE_KEY",
+)
 
 
 @contextmanager
 def _gemini_only_environment(api_key: str) -> Iterator[None]:
-    """Isolate generation from all inherited provider configuration."""
+    """Keep Supabase configuration while isolating generation to Gemini."""
     original = os.environ.copy()
     os.environ.clear()
+    os.environ.update(
+        {
+            name: original[name]
+            for name in _APP_CONFIG_ENV_VARS
+            if name in original
+        }
+    )
     os.environ["GEMINI_API_KEY"] = api_key
     try:
         yield

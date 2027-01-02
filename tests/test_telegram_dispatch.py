@@ -178,6 +178,14 @@ class TelegramDispatchTests(unittest.TestCase):
             "OPENROUTER_API_KEY": "router-key",
             "LLM_BASE_URL": "https://example.invalid/v1",
             "LLM_MODEL": "remote-model",
+            "EXTERNAL_SUPABASE_URL": "https://supabase.example",
+            "EXTERNAL_SUPABASE_ANON_KEY": "supabase-test-key",
+            "SUPABASE_URL": "https://legacy-supabase.example",
+            "SUPABASE_ANON_KEY": "legacy-supabase-test-key",
+            "SUPABASE_SERVICE_ROLE_KEY": "service-role-test-key",
+            "GEMINI_MODEL": "legacy-gemini-model",
+            "GROQ_API_KEY": "groq-key",
+            "OPENAI_API_KEY": "openai-key",
         }
 
         class FakeBot:
@@ -209,11 +217,22 @@ class TelegramDispatchTests(unittest.TestCase):
 
         self.assertEqual(settings_seen_by_agent["GEMINI_API_KEY"], "gemini-key")
         for name in (
+            "EXTERNAL_SUPABASE_URL",
+            "EXTERNAL_SUPABASE_ANON_KEY",
+            "SUPABASE_URL",
+            "SUPABASE_ANON_KEY",
+            "SUPABASE_SERVICE_ROLE_KEY",
+        ):
+            self.assertEqual(settings_seen_by_agent[name], environment[name])
+        for name in (
             "LLM_PROVIDER",
             "LLM_API_KEY",
             "OPENROUTER_API_KEY",
             "LLM_BASE_URL",
             "LLM_MODEL",
+            "GEMINI_MODEL",
+            "GROQ_API_KEY",
+            "OPENAI_API_KEY",
         ):
             self.assertNotIn(name, settings_seen_by_agent)
 

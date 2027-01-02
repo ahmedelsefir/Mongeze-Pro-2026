@@ -149,6 +149,31 @@ class LLMRetryAndToolTests(unittest.TestCase):
         draft.assert_called_once_with("Fix login", "auth.py", "HTTP 500")
         report.assert_not_called()
 
+    def test_search_verified_facts_is_owner_only_and_dispatched(self):
+        specs = {item["function"]["name"]: item["function"] for item in llm_brain._task_tools()}
+        self.assertEqual(specs["search_verified_facts"]["parameters"], {
+            "type": "object",
+            "properties": {"keyword": {"type": "string", "minLength": 1, "maxLength": 100}},
+            "required": ["keyword"],
+            "additionalProperties": False,
+        })
+
+        with patch("llm_brain.search_verified_facts", return_value="verified results") as search:
+            denied = llm_brain._execute_tool(
+                "search_verified_facts",
+                {"keyword": "service area"},
+                False,
+            )
+            allowed = llm_brain._execute_tool(
+                "search_verified_facts",
+                {"keyword": "service area"},
+                True,
+            )
+
+        self.assertIn("للمالك فقط", denied)
+        self.assertEqual(allowed, "verified results")
+        search.assert_called_once_with("service area")
+
     def test_web_tool_selection_instructions_are_explicit(self):
         prompt = llm_brain.build_system_prompt([], is_owner=False)
         specs = {item["function"]["name"]: item["function"] for item in llm_brain._public_tools()}

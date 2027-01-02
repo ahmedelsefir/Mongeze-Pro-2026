@@ -38,6 +38,10 @@ _MAX_DIAGNOSTIC_TEST_ENTRIES = 2_000
 _MAX_COPILOT_TITLE_CHARS = 120
 _MAX_COPILOT_AREA_CHARS = 160
 _MAX_COPILOT_ERROR_CHARS = 500
+_MAX_VERIFIED_FACT_QUERY_CHARS = 100
+_MAX_VERIFIED_FACT_COUNT = 5
+_MAX_VERIFIED_FACT_CHARS = 300
+_MAX_VERIFIED_FACT_OUTPUT_CHARS = 1800
 _WEB_TIMEOUT_SECONDS = 5
 _WEB_RESPONSE_BYTES = 128_000
 _WEB_TEXT_CHARS = 4000
@@ -748,6 +752,60 @@ def tool_search_memory(query: str) -> str:
     if not rows:
         return f"مفيش معلومات محفوظة بتطابق: {query}" if clean_query else "مفيش معلومات محفوظة لحد دلوقتي."
     return "المعلومات المحفوظة في Supabase:\n" + "\n".join(f"• {row['content']}" for row in rows)
+
+
+def search_verified_facts(keyword: str) -> str:
+    """Search bounded verified facts, falling back to the local fact cache on read failure."""
+    clean_keyword = "" if keyword is None else str(keyword)
+    clean_keyword = _normalize_digits(re.sub(r"\s+", " ", clean_keyword).strip())
+    clean_keyword = re.sub(r"[^\w\s-]", " ", clean_keyword)
+    clean_keyword = re.sub(r"\s+", " ", clean_keyword).strip()
+    clean_keyword = clean_keyword[:_MAX_VERIFIED_FACT_QUERY_CHARS]
+    if not clean_keyword:
+        return "اكتب كلمة مفتاحية للبحث عن الحقائق الموثقة."
+
+    fallback_used = False
+    try:
+        rows = _list_supabase_facts(clean_keyword)
+    except RuntimeError as error:
+        fallback_used = True
+        memory_facts = _load_memory().get("facts", [])
+        rows = memory_facts if isinstance(memory_facts, list) else []
+        if not rows:
+            return (
+                f"تعذر البحث في الحقائق الموثقة ({type(error).__name__})."
+                f" لا توجد حقائق محلية احتياطية."
+            )[:_MAX_VERIFIED_FACT_OUTPUT_CHARS]
+
+    matching_facts: list[str] = []
+    seen_facts: set[str] = set()
+    for row in rows:
+        content = row if isinstance(row, str) else row.get("content") if isinstance(row, dict) else None
+        if not isinstance(content, str):
+            continue
+        content = re.sub(r"\s+", " ", content).strip()
+        if clean_keyword.casefold() not in content.casefold():
+            continue
+        identity = content.casefold()
+        if identity in seen_facts:
+            continue
+        seen_facts.add(identity)
+        matching_facts.append(content[:_MAX_VERIFIED_FACT_CHARS])
+        if len(matching_facts) >= _MAX_VERIFIED_FACT_COUNT:
+            break
+
+    if not matching_facts:
+        if fallback_used:
+            return (
+                "تعذر البحث في Supabase ولم تُعثر على حقائق محلية احتياطية مطابقة."
+            )[:_MAX_VERIFIED_FACT_OUTPUT_CHARS]
+        return "مفيش حقائق موثقة مطابقة للكلمة."[:_MAX_VERIFIED_FACT_OUTPUT_CHARS]
+
+    heading = "الحقائق الموثقة المطابقة:"
+    if fallback_used:
+        heading += " (من النسخة المحلية الاحتياطية)"
+    result = heading + "\n" + "\n".join(f"• {fact}" for fact in matching_facts)
+    return result[:_MAX_VERIFIED_FACT_OUTPUT_CHARS]
 
 
 def tool_check_important_emails() -> str:

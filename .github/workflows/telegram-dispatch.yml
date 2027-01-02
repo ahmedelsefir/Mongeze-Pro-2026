@@ -35,11 +35,8 @@ jobs:
       - name: Run one bounded Telegram dispatch
         env:
           DISPATCH_PROMPT: ${{ inputs.prompt }}
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_TOKEN: ${{ secrets.TELEGRAM_TOKEN }}
-          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           OWNER_TELEGRAM_IDS: ${{ secrets.OWNER_TELEGRAM_IDS }}
-          GEMINI_MODEL: ${{ secrets.GEMINI_MODEL }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           EXTERNAL_SUPABASE_URL: ${{ secrets.EXTERNAL_SUPABASE_URL }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}

@@ -32,6 +32,7 @@ from tools import (
     tool_search_memory,
     tool_web_search,
     tool_fetch_page,
+    check_endpoint_health,
 )
 
 logger = logging.getLogger(__name__)
@@ -203,6 +204,7 @@ def _public_tools() -> list[dict[str, Any]]:
         {"type": "function", "function": {"name": "read_repo_file", "description": "اقرأ ملفاً نصياً من مستودع مشروع Mongeze-Pro-2026 للشرح أو تشخيص الأخطاء. أداة قراءة فقط وتختصر الملفات الطويلة.", "parameters": {"type": "object", "properties": {"file_path": {"type": "string", "minLength": 1, "description": "المسار النسبي للملف داخل المستودع"}}, "required": ["file_path"], "additionalProperties": False}}},
         {"type": "function", "function": {"name": "web_search", "description": "ابحث عن معلومات عامة على الويب، وأرجع مصادر وروابط وملخصات مختصرة.", "parameters": {"type": "object", "properties": {"query": {"type": "string", "minLength": 1, "maxLength": 300}}, "required": ["query"], "additionalProperties": False}}},
         {"type": "function", "function": {"name": "fetch_page", "description": "اجلب صفحة ويب عامة آمنة وأرجع رابط المصدر ونصاً مختصراً.", "parameters": {"type": "object", "properties": {"url": {"type": "string", "minLength": 1, "maxLength": 2000}}, "required": ["url"], "additionalProperties": False}}},
+        {"type": "function", "function": {"name": "check_endpoint_health", "description": "تحقق من حالة نقطة نهاية HTTP عامة بأمان وبمهلة قصيرة.", "parameters": {"type": "object", "properties": {"url": {"type": "string", "minLength": 1, "maxLength": 2000}, "timeout": {"type": "number", "minimum": 0.1, "maximum": 5.0}}, "required": ["url"], "additionalProperties": False}}},
         {"type": "function", "function": {"name": "get_services", "description": "اعرض الخدمات المتاحة للعملاء.", "parameters": {"type": "object", "properties": {}, "additionalProperties": False}}},
         {"type": "function", "function": {"name": "create_order", "description": "سجل طلب خدمة بعد توفر اسم العميل والمنطقة والخدمة.", "parameters": {"type": "object", "properties": {"name": {"type": "string", "minLength": 1}, "area": {"type": "string", "minLength": 1}, "service": {"type": "string", "minLength": 1}}, "required": ["name", "area", "service"], "additionalProperties": False}}},
     ]
@@ -312,6 +314,8 @@ def _execute_tool(
         return tool_web_search(str(args.get("query", "")))
     if name == "fetch_page":
         return tool_fetch_page(str(args.get("url", "")))
+    if name == "check_endpoint_health":
+        return check_endpoint_health(str(args.get("url", "")), args.get("timeout", 5.0))
     if name == "create_order":
         try:
             order = OrderPayload(

@@ -9,6 +9,7 @@ import os
 import re
 import socket
 import threading
+import time
 from datetime import date, datetime
 from html.parser import HTMLParser
 from ipaddress import ip_address
@@ -204,6 +205,27 @@ def tool_fetch_page(url: str) -> str:
         return f"Source: {final_url[:1000]}\nSummary: {summary}"
     except (http.client.HTTPException, HTTPError, URLError, TimeoutError, OSError, ValueError) as error:
         return f"تعذر جلب الصفحة بأمان ({type(error).__name__})."
+
+
+def check_endpoint_health(url: str, timeout: float = 5.0) -> str:
+    """Check a public HTTP endpoint once and return a bounded status summary."""
+    started_at = time.monotonic()
+    status_code = "none"
+    label = "error"
+    try:
+        target_url = _validate_web_url(url)
+        bounded_timeout = min(max(float(timeout), 0.1), _WEB_TIMEOUT_SECONDS)
+        request = Request(target_url, method="GET", headers={"User-Agent": "Mongez/1.0 (endpoint health)"})
+        with build_opener(_SafeRedirectHandler()).open(request, timeout=bounded_timeout) as response:
+            status = response.getcode()
+        status_code = str(status)
+        label = "ok" if 200 <= status < 300 else "error"
+    except HTTPError as error:
+        status_code = str(error.code)
+    except (http.client.HTTPException, URLError, TimeoutError, OSError, ValueError, TypeError, OverflowError):
+        pass
+    elapsed_ms = round((time.monotonic() - started_at) * 1000)
+    return f"status_code={status_code} elapsed_ms={elapsed_ms} label={label}"
 
 
 class ClientOrderSchema(BaseModel):

@@ -84,17 +84,23 @@ class LLMRetryAndToolTests(unittest.TestCase):
 
     def test_web_tools_are_public_and_dispatched_without_owner_access(self):
         names = {item["function"]["name"] for item in llm_brain._public_tools()}
-        self.assertTrue({"web_search", "fetch_page"}.issubset(names))
+        self.assertTrue({"web_search", "fetch_page", "check_endpoint_health"}.issubset(names))
 
         with (
             patch("llm_brain.tool_web_search", return_value="search result") as search,
             patch("llm_brain.tool_fetch_page", return_value="page result") as fetch,
+            patch("llm_brain.check_endpoint_health", return_value="endpoint result") as health,
         ):
             self.assertEqual(llm_brain._execute_tool("web_search", {"query": "topic"}, False), "search result")
             self.assertEqual(llm_brain._execute_tool("fetch_page", {"url": "https://example.com"}, False), "page result")
+            self.assertEqual(
+                llm_brain._execute_tool("check_endpoint_health", {"url": "https://example.com"}, False),
+                "endpoint result",
+            )
 
         search.assert_called_once_with("topic")
         fetch.assert_called_once_with("https://example.com")
+        health.assert_called_once_with("https://example.com", 5.0)
 
     @patch("llm_brain.fr.log_action")
     @patch("llm_brain._supabase_request")
